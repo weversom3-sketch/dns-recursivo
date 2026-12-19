@@ -7,6 +7,8 @@
 #     curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo sh -s servidor
 #
 # Para repositório privado, exporte antes um token de leitura:  GITHUB_TOKEN=... (veja o README)
+# Na TV box, se o systemd-resolved ocupar a porta 53, o instalador pergunta se pode liberar.
+# Para responder sim sem perguntar: ... | sudo DNSREC_LIBERAR_53=1 sh -s tvbox
 set -eu
 
 MODO=${1:-servidor}
@@ -64,8 +66,10 @@ if systemctl is-active --quiet dns-recursivo; then
   # Copia o comparador para usar depois
   install -m 0755 "$TMP/dns-recursivo-$VERSAO/comparar.sh" /usr/local/bin/dns-recursivo-comparar
   install -m 0644 "$TMP/dns-recursivo-$VERSAO/dominios-teste.txt" /etc/dns-recursivo/dominios-teste.txt
+  install -m 0755 "$TMP/dns-recursivo-$VERSAO/desinstalar.sh" /usr/local/bin/dns-recursivo-desinstalar
   echo "Comparar com o Unbound: dns-recursivo-comparar /etc/dns-recursivo/dominios-teste.txt IP_DO_UNBOUND 53 127.0.0.1 $PORTA"
   echo "Estatísticas:           dns-recursivo stats 127.0.0.1:9153"
+  echo "Remover:                sudo dns-recursivo-desinstalar"
 else
   echo "O serviço não subiu. Veja: journalctl -u dns-recursivo -n 30"
   exit 1

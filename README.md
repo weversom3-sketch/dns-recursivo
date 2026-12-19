@@ -27,8 +27,12 @@ export GITHUB_TOKEN=seu_token
 curl -fsSL -H "Authorization: token $GITHUB_TOKEN" https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo -E sh -s tvbox
 ```
 
-Remover: `sudo sh /caminho/do/pacote/desinstalar.sh`, ou
-`sudo systemctl disable --now dns-recursivo && sudo rm /usr/local/bin/dns-recursivo /etc/systemd/system/dns-recursivo.service`.
+Na TV box, se a porta 53 estiver com o systemd-resolved (o DNS interno do Armbian/Ubuntu),
+o instalador pergunta se pode liberar. Ele desliga só essa parte do resolved e aponta o
+`/etc/resolv.conf` para os DNS da sua rede, então a TV box continua com internet.
+Para responder sim sem pergunta, use `sudo DNSREC_LIBERAR_53=1 sh -s tvbox` no comando.
+
+Remover (desfaz também a mudança no systemd-resolved): `sudo dns-recursivo-desinstalar`.
 
 ## O que faz
 
