@@ -16,16 +16,16 @@ for par in x86_64-unknown-linux-musl:linux-x86_64:strip \
            aarch64-unknown-linux-musl:linux-arm64:aarch64-linux-gnu-strip \
            armv7-unknown-linux-musleabihf:linux-armv7:arm-linux-gnueabihf-strip; do
   alvo=${par%%:*}; resto=${par#*:}; nome=${resto%%:*}; strip=${resto#*:}
-  cargo build --release --target "$alvo" --bin dns-recursivo
-  D=$(mktemp -d)/dns-recursivo-$V
+  cargo build --release --target "$alvo" --bin revolution-dns
+  D=$(mktemp -d)/revolution-dns-$V
   mkdir -p "$D"
-  cp "$T/$alvo/release/dns-recursivo" "$D/"
-  $strip "$D/dns-recursivo" 2>/dev/null || true
-  cp deploy/dns-recursivo.service deploy/config.lado-a-lado.toml deploy/config.tvbox.toml \
+  cp "$T/$alvo/release/revolution-dns" "$D/"
+  $strip "$D/revolution-dns" 2>/dev/null || true
+  cp deploy/revolution-dns.service deploy/config.lado-a-lado.toml deploy/config.tvbox.toml \
      deploy/config.android.toml deploy/instalar.sh deploy/desinstalar.sh deploy/comparar.sh \
      deploy/dominios-teste.txt deploy/LEIA-ME.md "$D/"
-  P="dns-recursivo-$V-$nome.tar.gz"
-  tar czf "dist/$P" -C "$(dirname "$D")" "dns-recursivo-$V"
+  P="revolution-dns-$V-$nome.tar.gz"
+  tar czf "dist/$P" -C "$(dirname "$D")" "revolution-dns-$V"
   (cd dist && sha256sum "$P" > "$P.sha256")
   echo "Pacote: dist/$P"
 done

@@ -1,4 +1,4 @@
-//! DNS recursivo do provedor: servidor UDP/TCP com controle de acesso,
+//! Revolution DNS, DNS recursivo do provedor: servidor UDP/TCP com controle de acesso,
 //! cache, lista de bloqueio e métricas, sobre as bibliotecas do Hickory DNS.
 
 pub mod acl;

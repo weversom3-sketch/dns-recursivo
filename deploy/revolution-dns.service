@@ -1,13 +1,13 @@
 [Unit]
-Description=DNS recursivo do provedor (Rust)
+Description=Revolution DNS (DNS recursivo do provedor)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=dnsrec
-Group=dnsrec
-ExecStart=/usr/local/bin/dns-recursivo /etc/dns-recursivo/config.toml
+User=revdns
+Group=revdns
+ExecStart=/usr/local/bin/revolution-dns /etc/revolution-dns/config.toml
 Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=info,hickory_recursor=warn,hickory_proto=warn
@@ -22,7 +22,7 @@ PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
-ReadOnlyPaths=/etc/dns-recursivo
+ReadOnlyPaths=/etc/revolution-dns
 
 [Install]
 WantedBy=multi-user.target

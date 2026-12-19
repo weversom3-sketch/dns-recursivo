@@ -3,13 +3,13 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use dns_recursivo::acl::Acl;
-use dns_recursivo::blocklist::Blocklist;
-use dns_recursivo::cache::{Cache, CacheConfig};
-use dns_recursivo::config::Config;
-use dns_recursivo::metrics::{self, Metrics};
-use dns_recursivo::server::{self, Limits, Resolver};
-use dns_recursivo::upstream::{RecursorOptions, RecursorUpstream, ROOT_HINTS};
+use revolution_dns::acl::Acl;
+use revolution_dns::blocklist::Blocklist;
+use revolution_dns::cache::{Cache, CacheConfig};
+use revolution_dns::config::Config;
+use revolution_dns::metrics::{self, Metrics};
+use revolution_dns::server::{self, Limits, Resolver};
+use revolution_dns::upstream::{RecursorOptions, RecursorUpstream, ROOT_HINTS};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +30,7 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    // `dns-recursivo stats [endereço]` imprime as estatísticas no formato do
+    // `revolution-dns stats [endereço]` imprime as estatísticas no formato do
     // `unbound-control stats_noreset`.
     if args.get(1).map(String::as_str) == Some("stats") {
         let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9153");
@@ -104,7 +104,7 @@ async fn run() -> Result<(), String> {
         tracing::info!(%addr, "estatísticas em HTTP");
         tasks.push(tokio::spawn(metrics::serve(l, metrics)));
     }
-    tracing::info!(dnssec = validating, bloqueados = resolver.blocklist.len(), "DNS recursivo no ar");
+    tracing::info!(dnssec = validating, bloqueados = resolver.blocklist.len(), "Revolution DNS no ar");
 
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
     tracing::info!("encerrando");

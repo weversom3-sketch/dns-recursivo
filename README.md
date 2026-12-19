@@ -1,4 +1,4 @@
-# DNS recursivo do provedor (Rust)
+# Revolution DNS
 
 Resolvedor DNS recursivo para os clientes do provedor. Usa as bibliotecas do
 [Hickory DNS](https://github.com/hickory-dns/hickory-dns) 0.26 para o protocolo e a
@@ -11,28 +11,28 @@ O script descobre o processador, baixa o pacote certo, confere o sha256, instala
 
 TV box de teste na rede local (porta 53):
 ```sh
-curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo sh -s tvbox
+curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s tvbox
 ```
 
 Servidor, ao lado do Unbound (porta 5300, sem mexer no Unbound):
 ```sh
-curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo sh -s servidor
+curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s servidor
 ```
-No servidor, depois coloque as faixas dos clientes em `/etc/dns-recursivo/config.toml` e rode `systemctl restart dns-recursivo`.
+No servidor, depois coloque as faixas dos clientes em `/etc/revolution-dns/config.toml` e rode `systemctl restart revolution-dns`.
 
 Se o repositório estiver privado, o GitHub pede um token: crie um em
 Settings > Developer settings > Fine-grained tokens, só com leitura de Contents deste repositório, e rode:
 ```sh
 export GITHUB_TOKEN=seu_token
-curl -fsSL -H "Authorization: token $GITHUB_TOKEN" https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo -E sh -s tvbox
+curl -fsSL -H "Authorization: token $GITHUB_TOKEN" https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo -E sh -s tvbox
 ```
 
 Na TV box, se a porta 53 estiver com o systemd-resolved (o DNS interno do Armbian/Ubuntu),
 o instalador pergunta se pode liberar. Ele desliga só essa parte do resolved e aponta o
 `/etc/resolv.conf` para os DNS da sua rede, então a TV box continua com internet.
-Para responder sim sem pergunta, use `sudo DNSREC_LIBERAR_53=1 sh -s tvbox` no comando.
+Para responder sim sem pergunta, use `sudo REVDNS_LIBERAR_53=1 sh -s tvbox` no comando.
 
-Remover (desfaz também a mudança no systemd-resolved): `sudo dns-recursivo-desinstalar`.
+Remover (desfaz também a mudança no systemd-resolved): `sudo revolution-dns-desinstalar`.
 
 ## O que faz
 
@@ -43,18 +43,18 @@ Remover (desfaz também a mudança no systemd-resolved): `sudo dns-recursivo-des
 - **Lista de bloqueio:** arquivo com um domínio por linha (ex.: ordens judiciais/Anatel); bloqueia também os subdomínios e responde NXDOMAIN.
 - **DNSSEC:** validação ligada por padrão (resposta forjada vira SERVFAIL).
 - **Proteções:** ANY respondido com NOTIMP (RFC 8482), AXFR/IXFR recusados, UDP limitado a 1232 bytes com TC=1 para o cliente repetir por TCP, limite de conexões TCP e de consultas em andamento.
-- **Estatísticas no formato do Unbound:** `dns-recursivo stats` imprime as mesmas chaves do `unbound-control stats_noreset` (`total.num.queries`, `total.num.cachehits`, `num.answer.rcode.NXDOMAIN`…). Também há `/stats` (JSON) e `/unbound` por HTTP. Tudo desligado se `stats_listen` não for configurado.
+- **Estatísticas no formato do Unbound:** `revolution-dns stats` imprime as mesmas chaves do `unbound-control stats_noreset` (`total.num.queries`, `total.num.cachehits`, `num.answer.rcode.NXDOMAIN`…). Também há `/stats` (JSON) e `/unbound` por HTTP. Tudo desligado se `stats_listen` não for configurado.
 
 ## Como rodar
 
 ```bash
 cargo build --release
 cp config.example.toml config.toml   # ajuste listen e [acl] allow
-./target/release/dns-recursivo config.toml
+./target/release/revolution-dns config.toml
 dig @127.0.0.1 -p 5353 exemplo.com.br
 
 # estatísticas (precisa de stats_listen no config)
-./target/release/dns-recursivo stats 127.0.0.1:9153
+./target/release/revolution-dns stats 127.0.0.1:9153
 ```
 
 Observação: se a pasta do código estiver num disco montado com `noexec`,
@@ -100,6 +100,7 @@ Para gerar o pacote de novo: `sh deploy/empacotar.sh` (os requisitos estão no c
   RUSTSEC-2026-0118 / RUSTSEC-2026-0120 (validação NSEC3 do DNSSEC entrava em laço sem fim
   até esgotar a memória; derrubava o DNS com uma resposta montada). `lru` atualizado para 0.19
   (avisos RUSTSEC-2026-0002 e RUSTSEC-2026-0253). `cargo audit` sem pendências.
+- 0.2.0 (19/12/2026): projeto renomeado para Revolution DNS (programa `revolution-dns`, serviço, comandos e pastas). O instalador troca uma instalação antiga `dns-recursivo` pela nova e mantém a configuração.
 - 0.1.2 (19/12/2026): o instalador da TV box libera a porta 53 do systemd-resolved (pergunta antes).
 - Para conferir de novo: `cargo install cargo-audit && cargo audit`.
 

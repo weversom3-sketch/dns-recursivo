@@ -3,12 +3,12 @@
 //! servidores raiz.
 
 use async_trait::async_trait;
-use dns_recursivo::acl::Acl;
-use dns_recursivo::blocklist::Blocklist;
-use dns_recursivo::cache::{Cache, CacheConfig};
-use dns_recursivo::metrics::Metrics;
-use dns_recursivo::server::{serve_tcp, serve_udp, Limits, Resolver};
-use dns_recursivo::upstream::{Answer, Upstream};
+use revolution_dns::acl::Acl;
+use revolution_dns::blocklist::Blocklist;
+use revolution_dns::cache::{Cache, CacheConfig};
+use revolution_dns::metrics::Metrics;
+use revolution_dns::server::{serve_tcp, serve_udp, Limits, Resolver};
+use revolution_dns::upstream::{Answer, Upstream};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};

@@ -3,7 +3,7 @@
 
 listen = ["0.0.0.0:5300"]
 
-# Estatísticas no formato do Unbound: dns-recursivo stats 127.0.0.1:9153
+# Estatísticas no formato do Unbound: revolution-dns stats 127.0.0.1:9153
 stats_listen = "127.0.0.1:9153"
 
 [acl]

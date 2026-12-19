@@ -188,15 +188,15 @@ impl Metrics {
     pub fn to_prometheus(&self) -> String {
         let mut out = String::new();
         for (k, v) in self.pairs() {
-            out.push_str(&format!("dnsrec_{k} {v}\n"));
+            out.push_str(&format!("revdns_{k} {v}\n"));
         }
         for (i, b) in LATENCY_BUCKETS_MS.iter().enumerate() {
             out.push_str(&format!(
-                "dnsrec_latency_ms_bucket{{le=\"{b}\"}} {}\n",
+                "revdns_latency_ms_bucket{{le=\"{b}\"}} {}\n",
                 self.latency_buckets[i].load(Relaxed)
             ));
         }
-        out.push_str(&format!("dnsrec_latency_ms_bucket{{le=\"+Inf\"}} {}\n", self.latency_count.load(Relaxed)));
+        out.push_str(&format!("revdns_latency_ms_bucket{{le=\"+Inf\"}} {}\n", self.latency_count.load(Relaxed)));
         out
     }
 }
@@ -246,8 +246,8 @@ mod tests {
         assert!(j.contains("\"queries_total\":3"));
         assert!(j.contains("\"cache_hit_ratio_pct\":25"));
         let p = m.to_prometheus();
-        assert!(p.contains("dnsrec_latency_ms_bucket{le=\"5\"} 0"));
-        assert!(p.contains("dnsrec_latency_ms_bucket{le=\"10\"} 1"));
+        assert!(p.contains("revdns_latency_ms_bucket{le=\"5\"} 0"));
+        assert!(p.contains("revdns_latency_ms_bucket{le=\"10\"} 1"));
     }
 
     #[test]

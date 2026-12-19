@@ -7,9 +7,9 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use async_trait::async_trait;
-use dns_recursivo::{acl::Acl, blocklist::Blocklist, cache::{Cache, CacheConfig}, metrics::Metrics};
-use dns_recursivo::server::{serve_udp, Limits, Resolver};
-use dns_recursivo::upstream::{Answer, Upstream};
+use revolution_dns::{acl::Acl, blocklist::Blocklist, cache::{Cache, CacheConfig}, metrics::Metrics};
+use revolution_dns::server::{serve_udp, Limits, Resolver};
+use revolution_dns::upstream::{Answer, Upstream};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{rdata::A, Name, RData, Record, RecordType};
 use std::str::FromStr;

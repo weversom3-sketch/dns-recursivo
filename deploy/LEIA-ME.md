@@ -14,10 +14,10 @@ Há um pacote para cada processador. Para saber qual usar, rode `uname -m`:
 A TV box vira um DNS de teste na rede local, na porta 53. Assim dá para apontar
 o DNS de um celular ou PC para ela e navegar normalmente.
 ```sh
-tar xzf dns-recursivo-0.1.2-linux-arm64.tar.gz
-cd dns-recursivo-0.1.2
+tar xzf revolution-dns-0.2.0-linux-arm64.tar.gz
+cd revolution-dns-0.2.0
 sh instalar.sh tvbox
-systemctl start dns-recursivo
+systemctl start revolution-dns
 dig @127.0.0.1 registro.br
 ```
 Depois, no celular ou PC de teste, coloque o IP da TV box como DNS.
@@ -32,11 +32,11 @@ Funciona como teste rápido, mas sem root o Android não abre a porta 53, então
 o DNS fica na 5300 e o teste é feito com o `dig` de um PC na mesma rede.
 No PC, com a depuração USB/rede ligada na TV box:
 ```sh
-tar xzf dns-recursivo-0.1.2-linux-arm64.tar.gz
+tar xzf revolution-dns-0.2.0-linux-arm64.tar.gz
 adb connect IP_DA_TVBOX
-adb push dns-recursivo-0.1.2/dns-recursivo dns-recursivo-0.1.2/config.android.toml /data/local/tmp/
-adb shell chmod 755 /data/local/tmp/dns-recursivo
-adb shell /data/local/tmp/dns-recursivo /data/local/tmp/config.android.toml
+adb push revolution-dns-0.2.0/revolution-dns revolution-dns-0.2.0/config.android.toml /data/local/tmp/
+adb shell chmod 755 /data/local/tmp/revolution-dns
+adb shell /data/local/tmp/revolution-dns /data/local/tmp/config.android.toml
 ```
 Em outro terminal do PC:
 ```sh
@@ -57,23 +57,23 @@ Assim dá para comparar os dois com tráfego real antes de qualquer troca.
 
 ## Passo a passo (como root)
 ```sh
-tar xzf dns-recursivo-0.1.2-linux-x86_64.tar.gz
-cd dns-recursivo-0.1.2
+tar xzf revolution-dns-0.2.0-linux-x86_64.tar.gz
+cd revolution-dns-0.2.0
 sh instalar.sh servidor
-nano /etc/dns-recursivo/config.toml     # coloque as faixas dos clientes em [acl] allow
-systemctl start dns-recursivo
+nano /etc/revolution-dns/config.toml     # coloque as faixas dos clientes em [acl] allow
+systemctl start revolution-dns
 dig @127.0.0.1 -p 5300 registro.br
 sh comparar.sh dominios-teste.txt
 ```
 
 ## Estatísticas para o seu sistema
-`dns-recursivo stats 127.0.0.1:9153` imprime no mesmo formato do `unbound-control stats_noreset`.
+`revolution-dns stats 127.0.0.1:9153` imprime no mesmo formato do `unbound-control stats_noreset`.
 Se o seu sistema chama o `unbound-control`, basta apontar para este comando.
 
 ## Depois, para trocar de vez (só quando decidir)
 1. Pare o Unbound na porta 53 ou mude ele de porta.
-2. Em `/etc/dns-recursivo/config.toml`, troque `5300` por `53` em `listen`.
-3. `systemctl restart dns-recursivo`.
+2. Em `/etc/revolution-dns/config.toml`, troque `5300` por `53` em `listen`.
+3. `systemctl restart revolution-dns`.
 Para voltar atrás: volte a porta para 5300 e religue o Unbound.
 
 ## Opcional: mais folga para picos de tráfego
