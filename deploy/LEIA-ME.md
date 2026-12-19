@@ -14,8 +14,8 @@ Há um pacote para cada processador. Para saber qual usar, rode `uname -m`:
 A TV box vira um DNS de teste na rede local, na porta 53. Assim dá para apontar
 o DNS de um celular ou PC para ela e navegar normalmente.
 ```sh
-tar xzf dns-recursivo-0.1.1-linux-arm64.tar.gz
-cd dns-recursivo-0.1.1
+tar xzf dns-recursivo-0.1.2-linux-arm64.tar.gz
+cd dns-recursivo-0.1.2
 sh instalar.sh tvbox
 systemctl start dns-recursivo
 dig @127.0.0.1 registro.br
@@ -32,9 +32,9 @@ Funciona como teste rápido, mas sem root o Android não abre a porta 53, então
 o DNS fica na 5300 e o teste é feito com o `dig` de um PC na mesma rede.
 No PC, com a depuração USB/rede ligada na TV box:
 ```sh
-tar xzf dns-recursivo-0.1.1-linux-arm64.tar.gz
+tar xzf dns-recursivo-0.1.2-linux-arm64.tar.gz
 adb connect IP_DA_TVBOX
-adb push dns-recursivo-0.1.1/dns-recursivo dns-recursivo-0.1.1/config.android.toml /data/local/tmp/
+adb push dns-recursivo-0.1.2/dns-recursivo dns-recursivo-0.1.2/config.android.toml /data/local/tmp/
 adb shell chmod 755 /data/local/tmp/dns-recursivo
 adb shell /data/local/tmp/dns-recursivo /data/local/tmp/config.android.toml
 ```
@@ -57,8 +57,8 @@ Assim dá para comparar os dois com tráfego real antes de qualquer troca.
 
 ## Passo a passo (como root)
 ```sh
-tar xzf dns-recursivo-0.1.1-linux-x86_64.tar.gz
-cd dns-recursivo-0.1.1
+tar xzf dns-recursivo-0.1.2-linux-x86_64.tar.gz
+cd dns-recursivo-0.1.2
 sh instalar.sh servidor
 nano /etc/dns-recursivo/config.toml     # coloque as faixas dos clientes em [acl] allow
 systemctl start dns-recursivo

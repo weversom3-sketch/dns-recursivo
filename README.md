@@ -100,6 +100,7 @@ Para gerar o pacote de novo: `sh deploy/empacotar.sh` (os requisitos estão no c
   RUSTSEC-2026-0118 / RUSTSEC-2026-0120 (validação NSEC3 do DNSSEC entrava em laço sem fim
   até esgotar a memória; derrubava o DNS com uma resposta montada). `lru` atualizado para 0.19
   (avisos RUSTSEC-2026-0002 e RUSTSEC-2026-0253). `cargo audit` sem pendências.
+- 0.1.2 (19/12/2026): o instalador da TV box libera a porta 53 do systemd-resolved (pergunta antes).
 - Para conferir de novo: `cargo install cargo-audit && cargo audit`.
 
 ## O que falta para produção

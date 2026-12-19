@@ -12,7 +12,7 @@
 set -eu
 
 MODO=${1:-servidor}
-VERSAO=0.1.1
+VERSAO=0.1.2
 REPO=${DNSREC_REPO:-weversom3-sketch/dns-recursivo}
 BASE=${DNSREC_BASE:-https://raw.githubusercontent.com/$REPO/main/dist}
 
@@ -44,7 +44,7 @@ trap 'rm -rf "$TMP"' EXIT
 echo "Baixando $PACOTE ..."
 baixar "$BASE/$PACOTE" "$TMP/$PACOTE" || { echo "Não consegui baixar. Se o repositório for privado, defina GITHUB_TOKEN."; exit 1; }
 baixar "$BASE/$PACOTE.sha256" "$TMP/$PACOTE.sha256"
-(cd "$TMP" && sha256sum -c "$PACOTE.sha256" >/dev/null) || { echo "O arquivo baixado não confere (sha256). Parei."; exit 1; }
+(cd "$TMP" && sha256sum -c "$PACOTE.sha256" >/dev/null) || { echo "O arquivo baixado não confere (sha256). Parei. Se acabou de sair versão nova, o GitHub pode levar até 5 minutos para atualizar a cópia; tente de novo depois."; exit 1; }
 echo "Arquivo conferido."
 
 tar xzf "$TMP/$PACOTE" -C "$TMP"
