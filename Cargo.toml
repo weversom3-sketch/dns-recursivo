@@ -1,6 +1,6 @@
 [package]
 name = "revolution-dns"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -18,6 +18,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1"
 lru = "0.19.2"
 socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.16.0"
 
 # Alocador mais rápido; em ARM 32 bits fica o padrão (não compila estático lá).
 [target.'cfg(target_pointer_width = "64")'.dependencies]

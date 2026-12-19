@@ -5,6 +5,7 @@ pub mod acl;
 pub mod blocklist;
 pub mod cache;
 pub mod config;
+pub mod dnstap;
 pub mod metrics;
 pub mod server;
 pub mod upstream;

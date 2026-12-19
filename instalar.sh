@@ -3,6 +3,8 @@
 #
 #   TV box na rede local (porta 53):
 #     curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s tvbox
+#   No lugar do Unbound desta máquina (porta 53; lê redes e dnstap do Unbound e pergunta antes de trocar):
+#     curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s producao
 #   Servidor, ao lado do Unbound (porta 5300):
 #     curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s servidor
 #
@@ -12,14 +14,14 @@
 set -eu
 
 MODO=${1:-servidor}
-VERSAO=0.2.0
+VERSAO=0.3.0
 REPO=${REVDNS_REPO:-weversom3-sketch/revolution-dns}
 # Nome antigo do repositório, usado se o novo ainda não existir.
 REPO_ANTIGO=weversom3-sketch/dns-recursivo
 BASE=${REVDNS_BASE:-}
 
 [ "$(id -u)" -eq 0 ] || { echo "Rode como root (use sudo)."; exit 1; }
-case "$MODO" in servidor|tvbox) ;; *) echo "Use: servidor ou tvbox"; exit 1 ;; esac
+case "$MODO" in servidor|tvbox|producao) ;; *) echo "Use: servidor, tvbox ou producao"; exit 1 ;; esac
 
 case "$(uname -m)" in
   x86_64|amd64)          ARQ=x86_64 ;;
@@ -59,6 +61,11 @@ baixar "$BASE/$PACOTE" "$TMP/$PACOTE" || { echo "Não consegui baixar $PACOTE.";
 echo "Arquivo conferido."
 
 tar xzf "$TMP/$PACOTE" -C "$TMP"
+if [ "$MODO" = producao ]; then
+  # O instalador do pacote cuida de tudo, inclusive da pergunta antes de trocar o Unbound.
+  ( cd "$TMP/revolution-dns-$VERSAO" && sh ./instalar.sh producao )
+  exit $?
+fi
 REVDNS_ONLINE=1 sh "$TMP/revolution-dns-$VERSAO/instalar.sh" "$MODO"
 
 [ "$MODO" = tvbox ] && PORTA=53 || PORTA=5300

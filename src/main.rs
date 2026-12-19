@@ -8,9 +8,12 @@ use revolution_dns::blocklist::Blocklist;
 use revolution_dns::cache::{Cache, CacheConfig};
 use revolution_dns::config::Config;
 use revolution_dns::metrics::{self, Metrics};
-use revolution_dns::server::{self, Limits, Resolver};
+use revolution_dns::dnstap::Dnstap;
+use revolution_dns::server::{self, Limits, OpcoesResposta, Resolver};
 use revolution_dns::upstream::{RecursorOptions, RecursorUpstream, ROOT_HINTS};
 use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
@@ -32,6 +35,21 @@ async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     // `revolution-dns stats [endereço]` imprime as estatísticas no formato do
     // `unbound-control stats_noreset`.
+    // `revolution-dns consultar NOME [IP:PORTA]`: faz uma consulta e mostra a resposta.
+    // Usado pelo instalador para conferir se o DNS respondeu antes de desligar o Unbound.
+    // `revolution-dns validar ARQUIVO`: confere a configuração sem ligar o DNS.
+    if args.get(1).map(String::as_str) == Some("validar") {
+        let arq = args.get(2).ok_or("uso: revolution-dns validar ARQUIVO")?;
+        let cfg = Config::from_file(arq)?;
+        Acl::parse(&cfg.acl.allow)?;
+        println!("{arq}: configuração válida ({} redes liberadas)", cfg.acl.allow.len());
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("consultar") {
+        let nome = args.get(2).ok_or("uso: revolution-dns consultar NOME [IP:PORTA]")?;
+        let addr = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:53");
+        return consultar(nome, addr).await;
+    }
     if args.get(1).map(String::as_str) == Some("stats") {
         let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9153");
         return print_stats(addr).await;
@@ -70,6 +88,10 @@ async fn run() -> Result<(), String> {
         min_ttl: Duration::from_secs(cfg.cache.min_ttl),
         max_ttl: Duration::from_secs(cfg.cache.max_ttl),
         negative_max_ttl: Duration::from_secs(cfg.cache.negative_max_ttl),
+        serve_expired: cfg.cache.serve_expired,
+        serve_expired_ttl: Duration::from_secs(cfg.cache.serve_expired_ttl),
+        serve_expired_reply_ttl: cfg.cache.serve_expired_reply_ttl,
+        prefetch: cfg.cache.prefetch,
     });
     let limits = Limits {
         resolve_timeout: Duration::from_secs(cfg.limits.resolve_timeout_secs),
@@ -78,7 +100,31 @@ async fn run() -> Result<(), String> {
         max_inflight_udp: cfg.limits.max_inflight_udp,
     };
     let metrics = Arc::new(Metrics::default());
-    let resolver = Arc::new(Resolver::new(acl, blocklist, cache, Arc::new(upstream), metrics.clone(), limits));
+    let dnstap = cfg.dnstap.as_ref().map(|d| {
+        tracing::info!(socket = %d.socket, "dnstap ligado");
+        Dnstap::iniciar(d.socket.clone(), d.identidade.clone())
+    });
+    if let Some(d) = &dnstap {
+        // Copia os contadores do dnstap para as estatísticas.
+        let (c, m) = (d.contadores.clone(), metrics.clone());
+        tokio::spawn(async move {
+            loop {
+                m.dnstap_enviadas.store(c.enviadas.load(Ordering::Relaxed), Ordering::Relaxed);
+                m.dnstap_descartadas.store(c.descartadas.load(Ordering::Relaxed), Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+    let respostas = OpcoesResposta {
+        minimas: cfg.respostas.minimas,
+        rodizio: cfg.respostas.rodizio,
+        espera_antes_de_vencida: Duration::from_millis(cfg.cache.serve_expired_client_timeout_ms),
+    };
+    let resolver = Arc::new(
+        Resolver::new(acl, blocklist, cache, Arc::new(upstream), metrics.clone(), limits)
+            .com_respostas(respostas)
+            .com_dnstap(dnstap),
+    );
 
     let mut tasks = Vec::new();
     for addr in &cfg.listen {
@@ -95,6 +141,21 @@ async fn run() -> Result<(), String> {
         tracing::info!(%addr, "escutando UDP e TCP");
         tasks.push(tokio::spawn(server::serve_udp(Arc::new(udp), resolver.clone())));
         tasks.push(tokio::spawn(server::serve_tcp(tcp, resolver.clone())));
+    }
+    if let Some(porta) = cfg.listen_automatic {
+        let mut ja = HashSet::new();
+        let n = escutar_automatico(porta, &resolver, &mut ja)?;
+        if n == 0 {
+            return Err(format!("não consegui abrir a porta {porta} em nenhum IP da máquina (veja os avisos acima)"));
+        }
+        tracing::info!(porta, enderecos = n, "escutando em cada IP da máquina (automático)");
+        let r2 = resolver.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = escutar_automatico(porta, &r2, &mut ja);
+            }
+        }));
     }
     if tasks.is_empty() {
         return Err("nenhum endereço de escuta pôde ser aberto".into());
@@ -150,4 +211,70 @@ fn bind_pair(addr: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
     t.listen(1024)?;
 
     Ok((UdpSocket::from_std(u.into())?, TcpListener::from_std(t.into())?))
+}
+
+/// Abre UDP e TCP na porta em cada IP da máquina ainda não aberto, para responder
+/// pelo mesmo IP em que a consulta chegou (equivale ao interface-automatic do Unbound).
+/// IPv6 de enlace (fe80::) fica de fora. Devolve quantos endereços estão abertos.
+fn escutar_automatico(porta: u16, resolver: &Arc<Resolver>, ja: &mut HashSet<IpAddr>) -> Result<usize, String> {
+    let ifs = if_addrs::get_if_addrs().map_err(|e| format!("não consegui listar os IPs da máquina: {e}"))?;
+    let mut ips: Vec<IpAddr> = ifs
+        .into_iter()
+        .map(|i| i.ip())
+        .filter(|ip| !matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80))
+        .collect();
+    ips.sort();
+    ips.dedup();
+    for ip in ips {
+        if ja.contains(&ip) {
+            continue;
+        }
+        let sa = SocketAddr::new(ip, porta);
+        match bind_pair(sa) {
+            Ok((udp, tcp)) => {
+                tracing::info!(addr = %sa, "escutando");
+                tokio::spawn(server::serve_udp(Arc::new(udp), resolver.clone()));
+                tokio::spawn(server::serve_tcp(tcp, resolver.clone()));
+                ja.insert(ip);
+            }
+            Err(e) => tracing::warn!(addr = %sa, %e, "não consegui abrir"),
+        }
+    }
+    Ok(ja.len())
+}
+
+async fn consultar(nome: &str, addr: &str) -> Result<(), String> {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RecordType};
+    use std::str::FromStr;
+    let mut nome = nome.to_string();
+    if !nome.ends_with('.') {
+        nome.push('.');
+    }
+    let destino: SocketAddr = addr.parse().map_err(|_| format!("endereço inválido: {addr}"))?;
+    let mut m = Message::new(rand_id(), MessageType::Query, OpCode::Query);
+    m.metadata.recursion_desired = true;
+    m.add_query(Query::query(Name::from_str(&nome).map_err(|e| e.to_string())?, RecordType::A));
+    let local = if destino.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let s = UdpSocket::bind(local).await.map_err(|e| e.to_string())?;
+    s.send_to(&m.to_vec().map_err(|e| e.to_string())?, destino).await.map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(10), s.recv_from(&mut buf))
+        .await
+        .map_err(|_| "sem resposta em 10 segundos".to_string())?
+        .map_err(|e| e.to_string())?;
+    let r = Message::from_vec(&buf[..n]).map_err(|e| e.to_string())?;
+    println!("{} {}", nome, r.metadata.response_code);
+    for a in &r.answers {
+        println!("{a}");
+    }
+    if r.metadata.response_code == ResponseCode::NoError && !r.answers.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("resposta sem endereço ({})", r.metadata.response_code))
+    }
+}
+
+fn rand_id() -> u16 {
+    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos() & 0xffff) as u16
 }

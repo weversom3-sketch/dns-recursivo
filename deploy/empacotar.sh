@@ -23,7 +23,8 @@ for par in x86_64-unknown-linux-musl:linux-x86_64:strip \
   $strip "$D/revolution-dns" 2>/dev/null || true
   cp deploy/revolution-dns.service deploy/config.lado-a-lado.toml deploy/config.tvbox.toml \
      deploy/config.android.toml deploy/instalar.sh deploy/desinstalar.sh deploy/comparar.sh \
-     deploy/dominios-teste.txt deploy/LEIA-ME.md "$D/"
+     deploy/dominios-teste.txt deploy/LEIA-ME.md \
+     deploy/trocar.sh deploy/voltar-unbound.sh deploy/unbound-control-compat.sh "$D/"
   P="revolution-dns-$V-$nome.tar.gz"
   tar czf "dist/$P" -C "$(dirname "$D")" "revolution-dns-$V"
   (cd dist && sha256sum "$P" > "$P.sha256")

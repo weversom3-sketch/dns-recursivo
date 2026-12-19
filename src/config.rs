@@ -6,7 +6,11 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Endereços onde o DNS escuta (UDP e TCP), ex.: ["0.0.0.0:53", "[::]:53"].
+    #[serde(default)]
     pub listen: Vec<String>,
+    /// Escuta nesta porta em cada IP da máquina, um a um, e responde pelo mesmo IP
+    /// em que recebeu (como o `interface-automatic` do Unbound). IPs novos entram sozinhos.
+    pub listen_automatic: Option<u16>,
     /// Endereço HTTP das estatísticas. Sem este campo, fica desligado.
     pub stats_listen: Option<String>,
     pub acl: AclConfig,
@@ -18,6 +22,34 @@ pub struct Config {
     pub blocklist: BlocklistSection,
     #[serde(default)]
     pub limits: LimitsSection,
+    #[serde(default)]
+    pub respostas: RespostasSection,
+    /// Cópia das respostas para um leitor dnstap (como o `dnstap` do Unbound).
+    pub dnstap: Option<DnstapSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RespostasSection {
+    /// Sem seção de autoridade nas respostas positivas (minimal-responses).
+    pub minimas: bool,
+    /// Gira a ordem dos IPs a cada resposta (rrset-roundrobin).
+    pub rodizio: bool,
+}
+
+impl Default for RespostasSection {
+    fn default() -> Self {
+        Self { minimas: true, rodizio: true }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnstapSection {
+    /// Socket Unix do leitor (dnstap-socket-path).
+    pub socket: String,
+    /// Nome enviado junto (dnstap-send-identity). Sem este campo, não envia.
+    pub identidade: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,11 +66,29 @@ pub struct CacheSection {
     pub min_ttl: u64,
     pub max_ttl: u64,
     pub negative_max_ttl: u64,
+    /// serve-expired do Unbound.
+    pub serve_expired: bool,
+    pub serve_expired_ttl: u64,
+    pub serve_expired_reply_ttl: u32,
+    /// Milissegundos esperando a resposta nova antes de entregar a vencida.
+    pub serve_expired_client_timeout_ms: u64,
+    /// prefetch do Unbound.
+    pub prefetch: bool,
 }
 
 impl Default for CacheSection {
     fn default() -> Self {
-        Self { max_entries: 200_000, min_ttl: 0, max_ttl: 86_400, negative_max_ttl: 300 }
+        Self {
+            max_entries: 200_000,
+            min_ttl: 0,
+            max_ttl: 86_400,
+            negative_max_ttl: 300,
+            serve_expired: false,
+            serve_expired_ttl: 86_400,
+            serve_expired_reply_ttl: 30,
+            serve_expired_client_timeout_ms: 1800,
+            prefetch: false,
+        }
     }
 }
 
@@ -91,7 +141,11 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|e| format!("configuração inválida: {e}"))
+        let c: Self = toml::from_str(text).map_err(|e| format!("configuração inválida: {e}"))?;
+        if c.listen.is_empty() && c.listen_automatic.is_none() {
+            return Err("configuração inválida: defina `listen` ou `listen_automatic`".into());
+        }
+        Ok(c)
     }
 }
 

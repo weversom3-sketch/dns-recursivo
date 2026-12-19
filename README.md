@@ -14,6 +14,18 @@ TV box de teste na rede local (porta 53):
 curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s tvbox
 ```
 
+No lugar do Unbound de uma máquina (porta 53):
+```sh
+curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s producao
+```
+Lê do próprio Unbound as redes liberadas (`access-control ... allow`), o socket do dnstap,
+serve-expired, prefetch, minimal-responses e rrset-roundrobin, e monta `/etc/revolution-dns/config.toml`.
+Depois pergunta se pode trocar. A troca (`revolution-dns-trocar`) para o Unbound, liga o Revolution DNS,
+confere se ele resolve nomes e, se não resolver em 30 segundos, religa o Unbound sozinho.
+Para voltar a qualquer momento: `sudo revolution-dns-voltar-unbound`. O Unbound continua instalado.
+Se algum sistema lê `unbound-control stats`, um atalho em `/usr/local/sbin/unbound-control` responde
+no mesmo formato enquanto o Revolution DNS estiver no lugar.
+
 Servidor, ao lado do Unbound (porta 5300, sem mexer no Unbound):
 ```sh
 curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s servidor
@@ -40,6 +52,10 @@ Remover (desfaz também a mudança no systemd-resolved): `sudo revolution-dns-de
 - **Controle de acesso (ACL):** só as redes em `[acl] allow` recebem resposta; o resto recebe REFUSED. Isso evita virar resolvedor aberto.
 - **Cache próprio:** respostas positivas e negativas (NXDOMAIN/NODATA), TTL mínimo/máximo, limite de entradas.
 - **Consultas iguais simultâneas viram uma só** ida à internet.
+- **dnstap:** manda cada resposta dada aos clientes para um leitor dnstap (socket Unix, Frame Streams bidirecional), com os mesmos campos do Unbound (`dnstap-log-client-response-messages`). Conferido com o leitor `dnstap` padrão.
+- **serve-expired e prefetch:** como no Unbound; se a internet falhar, entrega a resposta vencida (TTL 30) por até `serve_expired_ttl`, e renova sozinho os nomes perto de vencer.
+- **Responde pelo IP certo:** `listen_automatic = 53` escuta em cada IP da máquina, um a um (como o `interface-automatic`), e abre sozinho IPs que aparecerem depois.
+- **minimal-responses e rrset-roundrobin:** seção `[respostas]`.
 - **Lista de bloqueio:** arquivo com um domínio por linha (ex.: ordens judiciais/Anatel); bloqueia também os subdomínios e responde NXDOMAIN.
 - **DNSSEC:** validação ligada por padrão (resposta forjada vira SERVFAIL).
 - **Proteções:** ANY respondido com NOTIMP (RFC 8482), AXFR/IXFR recusados, UDP limitado a 1232 bytes com TC=1 para o cliente repetir por TCP, limite de conexões TCP e de consultas em andamento.
@@ -63,7 +79,7 @@ use `CARGO_TARGET_DIR=/outro/lugar cargo build`.
 ## Testes
 
 ```bash
-cargo test                                         # 21 testes (unidade + ponta a ponta)
+cargo test                                         # 32 testes (unidade + ponta a ponta)
 cargo run --release --example carga -- 50 4000 5000  # carga local com cache
 ```
 
@@ -100,6 +116,7 @@ Para gerar o pacote de novo: `sh deploy/empacotar.sh` (os requisitos estão no c
   RUSTSEC-2026-0118 / RUSTSEC-2026-0120 (validação NSEC3 do DNSSEC entrava em laço sem fim
   até esgotar a memória; derrubava o DNS com uma resposta montada). `lru` atualizado para 0.19
   (avisos RUSTSEC-2026-0002 e RUSTSEC-2026-0253). `cargo audit` sem pendências.
+- 0.3.0 (19/12/2026): dnstap, serve-expired, prefetch, `listen_automatic`, respostas mínimas e rodízio, modo `producao` com troca e volta para o Unbound.
 - 0.2.0 (19/12/2026): projeto renomeado para Revolution DNS (programa `revolution-dns`, serviço, comandos e pastas). O instalador troca uma instalação antiga `dns-recursivo` pela nova e mantém a configuração.
 - 0.1.2 (19/12/2026): o instalador da TV box libera a porta 53 do systemd-resolved (pergunta antes).
 - Para conferir de novo: `cargo install cargo-audit && cargo audit`.
@@ -107,6 +124,7 @@ Para gerar o pacote de novo: `sh deploy/empacotar.sh` (os requisitos estão no c
 ## O que falta para produção
 
 1. Testar a recursão real contra a internet e comparar respostas com o Unbound (o ambiente onde foi escrito não tem acesso à porta 53).
+   Ainda não tem: `aggressive-nsec` (o recursor do Hickory não faz) e `prefetch-key`. `qname-minimisation` é feito pelo Hickory (modo estrito).
 2. O recursor do Hickory é recente: rodar em paralelo com o Unbound antes de trocar.
 3. Limite de consultas por cliente (proteção contra cliente infectado).
 4. Vários sockets UDP na mesma porta (`SO_REUSEPORT`) para usar todos os núcleos em pico (o buffer UDP já foi aumentado).

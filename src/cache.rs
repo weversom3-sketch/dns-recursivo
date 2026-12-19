@@ -1,6 +1,11 @@
 //! Cache de respostas próprio, na frente do recursor.
 //! Guarda respostas positivas e negativas (NXDOMAIN e NODATA) até o TTL vencer,
 //! com limite de entradas (descarta as menos usadas) e TTL mínimo/máximo.
+//!
+//! Como no Unbound:
+//! - serve-expired: depois de vencida, a resposta ainda fica guardada por
+//!   `serve_expired_ttl` e pode ser usada se a resolução nova falhar ou demorar;
+//! - prefetch: quando falta menos de 10% do TTL, avisa para renovar em segundo plano.
 
 use crate::upstream::Answer;
 use hickory_proto::op::{Query, ResponseCode};
@@ -16,6 +21,14 @@ pub struct CacheConfig {
     pub min_ttl: Duration,
     pub max_ttl: Duration,
     pub negative_max_ttl: Duration,
+    /// Guarda respostas vencidas para usar se a internet falhar (serve-expired).
+    pub serve_expired: bool,
+    /// Por quanto tempo depois de vencer a resposta ainda pode ser usada.
+    pub serve_expired_ttl: Duration,
+    /// TTL que vai na resposta vencida entregue ao cliente (Unbound: 30).
+    pub serve_expired_reply_ttl: u32,
+    /// Renova em segundo plano os nomes perto de vencer.
+    pub prefetch: bool,
 }
 
 impl Default for CacheConfig {
@@ -25,8 +38,21 @@ impl Default for CacheConfig {
             min_ttl: Duration::from_secs(0),
             max_ttl: Duration::from_secs(86_400),
             negative_max_ttl: Duration::from_secs(300),
+            serve_expired: false,
+            serve_expired_ttl: Duration::from_secs(86_400),
+            serve_expired_reply_ttl: 30,
+            prefetch: false,
         }
     }
+}
+
+/// Resultado de uma consulta ao cache.
+#[derive(Debug, Clone)]
+pub enum Achado {
+    /// Dentro do TTL. `prefetch` = é hora de renovar em segundo plano.
+    Valido { resposta: Answer, prefetch: bool },
+    /// Vencida, mas ainda dentro do prazo do serve-expired.
+    Vencido(Answer),
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Debug)]
@@ -41,6 +67,8 @@ struct Entry {
     answer: Answer,
     stored_at: Instant,
     expires_at: Instant,
+    ttl: Duration,
+    prefetch_pedido: bool,
 }
 
 pub struct Cache {
@@ -71,24 +99,50 @@ impl Cache {
         self.len() == 0
     }
 
-    /// Devolve a resposta guardada com os TTLs já descontados do tempo em cache.
+    /// Devolve a resposta válida (TTLs já descontados do tempo em cache).
     pub fn get(&self, q: &Query, dnssec_ok: bool) -> Option<Answer> {
         self.get_at(q, dnssec_ok, Instant::now())
     }
 
     pub fn get_at(&self, q: &Query, dnssec_ok: bool, now: Instant) -> Option<Answer> {
+        match self.consultar_at(q, dnssec_ok, now)? {
+            Achado::Valido { resposta, .. } => Some(resposta),
+            Achado::Vencido(_) => None,
+        }
+    }
+
+    pub fn consultar(&self, q: &Query, dnssec_ok: bool) -> Option<Achado> {
+        self.consultar_at(q, dnssec_ok, Instant::now())
+    }
+
+    pub fn consultar_at(&self, q: &Query, dnssec_ok: bool, now: Instant) -> Option<Achado> {
         let key = Self::key(q, dnssec_ok);
         let mut inner = self.inner.lock().unwrap();
-        let entry = inner.get(&key)?;
+        let entry = inner.get_mut(&key)?;
         if now >= entry.expires_at {
+            if self.cfg.serve_expired && now < entry.expires_at + self.cfg.serve_expired_ttl {
+                let mut a = entry.answer.clone();
+                let t = self.cfg.serve_expired_reply_ttl;
+                a.answers.iter_mut().chain(a.authority.iter_mut()).for_each(|r| r.ttl = t);
+                a.ttl = Duration::from_secs(t as u64);
+                return Some(Achado::Vencido(a));
+            }
             inner.pop(&key);
             return None;
+        }
+        let restante = entry.expires_at - now;
+        let prefetch = self.cfg.prefetch
+            && !entry.prefetch_pedido
+            && entry.ttl >= Duration::from_secs(10)
+            && restante * 10 < entry.ttl;
+        if prefetch {
+            entry.prefetch_pedido = true;
         }
         let elapsed = now.duration_since(entry.stored_at).as_secs() as u32;
         let mut a = entry.answer.clone();
         a.answers.iter_mut().chain(a.authority.iter_mut()).for_each(|r| age(r, elapsed));
-        a.ttl = entry.expires_at - now;
-        Some(a)
+        a.ttl = restante;
+        Some(Achado::Valido { resposta: a, prefetch })
     }
 
     pub fn insert(&self, q: &Query, dnssec_ok: bool, answer: &Answer) {
@@ -115,7 +169,7 @@ impl Cache {
             .chain(stored.authority.iter_mut())
             .for_each(|r| r.ttl = r.ttl.min(cap).max(self.cfg.min_ttl.as_secs() as u32));
         stored.ttl = ttl;
-        let entry = Entry { answer: stored, stored_at: now, expires_at: now + ttl };
+        let entry = Entry { answer: stored, stored_at: now, expires_at: now + ttl, ttl, prefetch_pedido: false };
         self.inner.lock().unwrap().put(Self::key(q, dnssec_ok), entry);
     }
 }
@@ -160,6 +214,44 @@ mod tests {
         c.insert_at(&q("nao-existe.com."), false, &nx, t0);
         assert!(c.get_at(&q("nao-existe.com."), false, t0 + Duration::from_secs(9)).is_some());
         assert!(c.get_at(&q("nao-existe.com."), false, t0 + Duration::from_secs(11)).is_none());
+    }
+
+    #[test]
+    fn serve_expired_entrega_vencida_com_ttl_30() {
+        let cfg = CacheConfig { serve_expired: true, serve_expired_ttl: Duration::from_secs(3600), ..Default::default() };
+        let c = Cache::new(cfg);
+        let t0 = Instant::now();
+        c.insert_at(&q("site.com."), false, &a_answer("site.com.", 60), t0);
+        match c.consultar_at(&q("site.com."), false, t0 + Duration::from_secs(61)) {
+            Some(Achado::Vencido(a)) => assert_eq!(a.answers[0].ttl, 30),
+            outro => panic!("esperava vencida, veio {outro:?}"),
+        }
+        assert!(c.get_at(&q("site.com."), false, t0 + Duration::from_secs(61)).is_none());
+        assert!(c.consultar_at(&q("site.com."), false, t0 + Duration::from_secs(60 + 3601)).is_none());
+    }
+
+    #[test]
+    fn sem_serve_expired_vencida_some() {
+        let c = Cache::new(CacheConfig::default());
+        let t0 = Instant::now();
+        c.insert_at(&q("site.com."), false, &a_answer("site.com.", 60), t0);
+        assert!(c.consultar_at(&q("site.com."), false, t0 + Duration::from_secs(61)).is_none());
+    }
+
+    #[test]
+    fn prefetch_avisa_uma_vez_no_fim_do_ttl() {
+        let c = Cache::new(CacheConfig { prefetch: true, ..Default::default() });
+        let t0 = Instant::now();
+        c.insert_at(&q("p.com."), false, &a_answer("p.com.", 100), t0);
+        let pf = |s: u64| match c.consultar_at(&q("p.com."), false, t0 + Duration::from_secs(s)) {
+            Some(Achado::Valido { prefetch, .. }) => prefetch,
+            _ => panic!(),
+        };
+        assert!(!pf(50));
+        assert!(pf(95));
+        assert!(!pf(96), "só pede uma vez");
+        c.insert_at(&q("p.com."), false, &a_answer("p.com.", 100), t0 + Duration::from_secs(96));
+        assert!(pf(96 + 95), "depois de renovar, pode pedir de novo");
     }
 
     #[test]
