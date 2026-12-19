@@ -1,0 +1,24 @@
+[package]
+name = "dns-recursivo"
+version = "0.1.1"
+edition = "2021"
+
+[dependencies]
+# 0.26.x: corrige RUSTSEC-2026-0118 (laço sem fim na validação NSEC3 do DNSSEC).
+# Na 0.26 o recursor passou a ficar dentro do hickory-resolver (feature "recursor").
+hickory-proto = "0.26.4"
+hickory-net = "0.26.4"
+hickory-resolver = { version = "0.26.4", features = ["recursor", "dnssec-ring"] }
+tokio = { version = "1", features = ["full"] }
+ipnet = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+lru = "0.19.2"
+socket2 = { version = "0.5", features = ["all"] }
+
+# Alocador mais rápido; em ARM 32 bits fica o padrão (não compila estático lá).
+[target.'cfg(target_pointer_width = "64")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

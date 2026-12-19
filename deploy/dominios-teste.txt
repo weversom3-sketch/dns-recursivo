@@ -1,0 +1,32 @@
+# Domínios usados na comparação. Acrescente os que seus clientes mais usam.
+registro.br
+nic.br
+gov.br
+caixa.gov.br
+bb.com.br
+itau.com.br
+nubank.com.br
+bradesco.com.br
+globo.com
+g1.globo.com
+uol.com.br
+mercadolivre.com.br
+americanas.com.br
+google.com
+youtube.com
+whatsapp.com
+web.whatsapp.com
+facebook.com
+instagram.com
+netflix.com
+tiktok.com
+microsoft.com
+apple.com
+amazon.com.br
+cloudflare.com
+wikipedia.org
+github.com
+# deve dar NXDOMAIN nos dois
+este-dominio-nao-existe-xyz-2026.com.br
+# DNSSEC quebrado de propósito: deve dar SERVFAIL nos dois se o Unbound valida DNSSEC
+dnssec-failed.org

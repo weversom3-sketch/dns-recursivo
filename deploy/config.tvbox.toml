@@ -1,0 +1,38 @@
+# Configuração para TESTE numa TV box na rede local.
+# Escuta na porta 53, para você apontar o DNS de um celular ou PC para o IP da TV box.
+
+listen = ["0.0.0.0:53", "[::]:53"]
+
+# Estatísticas no formato do Unbound: dns-recursivo stats 127.0.0.1:9153
+stats_listen = "127.0.0.1:9153"
+
+[acl]
+# Só a rede local. Não deixe a TV box com IP público respondendo DNS.
+allow = [
+  "127.0.0.0/8",
+  "::1/128",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "fe80::/10",
+  "fd00::/8",
+]
+
+[cache]
+# TV box tem pouca memória: cache menor
+max_entries = 50000
+max_ttl = 86400
+negative_max_ttl = 300
+
+[recursor]
+dnssec = true
+record_cache_size = 65536
+
+[blocklist]
+file = "/etc/dns-recursivo/bloqueados.txt"
+
+[limits]
+resolve_timeout_secs = 10
+max_tcp_connections = 256
+max_inflight_udp = 2000

@@ -1,1 +1,110 @@
-# dns-recursivo
+# DNS recursivo do provedor (Rust)
+
+Resolvedor DNS recursivo para os clientes do provedor. Usa as bibliotecas do
+[Hickory DNS](https://github.com/hickory-dns/hickory-dns) 0.26 para o protocolo e a
+recursão a partir dos servidores raiz; o código próprio cuida do que é do provedor.
+
+## Instalação rápida (um comando)
+
+Funciona em Linux com systemd (Debian, Ubuntu, Armbian…), em x86_64, ARM 64 e ARM 32 bits.
+O script descobre o processador, baixa o pacote certo, confere o sha256, instala e inicia.
+
+TV box de teste na rede local (porta 53):
+```sh
+curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo sh -s tvbox
+```
+
+Servidor, ao lado do Unbound (porta 5300, sem mexer no Unbound):
+```sh
+curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo sh -s servidor
+```
+No servidor, depois coloque as faixas dos clientes em `/etc/dns-recursivo/config.toml` e rode `systemctl restart dns-recursivo`.
+
+Se o repositório estiver privado, o GitHub pede um token: crie um em
+Settings > Developer settings > Fine-grained tokens, só com leitura de Contents deste repositório, e rode:
+```sh
+export GITHUB_TOKEN=seu_token
+curl -fsSL -H "Authorization: token $GITHUB_TOKEN" https://raw.githubusercontent.com/weversom3-sketch/dns-recursivo/main/instalar.sh | sudo -E sh -s tvbox
+```
+
+Remover: `sudo sh /caminho/do/pacote/desinstalar.sh`, ou
+`sudo systemctl disable --now dns-recursivo && sudo rm /usr/local/bin/dns-recursivo /etc/systemd/system/dns-recursivo.service`.
+
+## O que faz
+
+- **Recursão própria:** parte dos 13 servidores raiz, sem depender de Google ou Cloudflare.
+- **Controle de acesso (ACL):** só as redes em `[acl] allow` recebem resposta; o resto recebe REFUSED. Isso evita virar resolvedor aberto.
+- **Cache próprio:** respostas positivas e negativas (NXDOMAIN/NODATA), TTL mínimo/máximo, limite de entradas.
+- **Consultas iguais simultâneas viram uma só** ida à internet.
+- **Lista de bloqueio:** arquivo com um domínio por linha (ex.: ordens judiciais/Anatel); bloqueia também os subdomínios e responde NXDOMAIN.
+- **DNSSEC:** validação ligada por padrão (resposta forjada vira SERVFAIL).
+- **Proteções:** ANY respondido com NOTIMP (RFC 8482), AXFR/IXFR recusados, UDP limitado a 1232 bytes com TC=1 para o cliente repetir por TCP, limite de conexões TCP e de consultas em andamento.
+- **Estatísticas no formato do Unbound:** `dns-recursivo stats` imprime as mesmas chaves do `unbound-control stats_noreset` (`total.num.queries`, `total.num.cachehits`, `num.answer.rcode.NXDOMAIN`…). Também há `/stats` (JSON) e `/unbound` por HTTP. Tudo desligado se `stats_listen` não for configurado.
+
+## Como rodar
+
+```bash
+cargo build --release
+cp config.example.toml config.toml   # ajuste listen e [acl] allow
+./target/release/dns-recursivo config.toml
+dig @127.0.0.1 -p 5353 exemplo.com.br
+
+# estatísticas (precisa de stats_listen no config)
+./target/release/dns-recursivo stats 127.0.0.1:9153
+```
+
+Observação: se a pasta do código estiver num disco montado com `noexec`,
+use `CARGO_TARGET_DIR=/outro/lugar cargo build`.
+
+## Testes
+
+```bash
+cargo test                                         # 21 testes (unidade + ponta a ponta)
+cargo run --release --example carga -- 50 4000 5000  # carga local com cache
+```
+
+Os testes de ponta a ponta sobem o servidor de verdade em 127.0.0.1 (UDP e TCP)
+com um resolvedor falso no lugar da internet: cache, ACL, bloqueio, NXDOMAIN com
+SOA, truncamento UDP→TCP, ANY/AXFR, consultas simultâneas, tempo esgotado e pacote inválido.
+
+Carga local (4 núcleos, binário estático, só respostas do cache): cerca de 46 mil
+consultas por segundo, latência p50 0,6 ms e p99 1,3 ms, com 0,4% sem resposta no pico.
+
+## Instalação no servidor
+
+Os pacotes prontos ficam em `dist/`, um por processador (x86_64, ARM 64 e ARM 32 bits para TV box).
+O programa é estático, não precisa de Rust. No servidor ele fica na porta 5300, **ao lado do Unbound**;
+na TV box de teste, na porta 53 da rede local. Veja `deploy/LEIA-ME.md`.
+
+Para gerar o pacote de novo: `sh deploy/empacotar.sh` (os requisitos estão no começo do script).
+
+## Organização
+
+| Arquivo | O que tem |
+|---|---|
+| `src/server.rs` | Servidor UDP/TCP, regras de resposta, junção de consultas iguais |
+| `src/upstream.rs` | Recursor do Hickory (`hickory-resolver`, feature `recursor`) e lista dos servidores raiz |
+| `src/cache.rs` | Cache próprio com TTL e limite |
+| `src/acl.rs` | Quem pode consultar |
+| `src/blocklist.rs` | Domínios bloqueados |
+| `src/metrics.rs` | Contadores, formato Unbound, JSON e HTTP |
+| `src/config.rs` | Arquivo de configuração |
+
+## Segurança
+
+- 0.1.1 (19/12/2026): Hickory atualizado de 0.25.2 para 0.26.4. A 0.25 tinha a falha
+  RUSTSEC-2026-0118 / RUSTSEC-2026-0120 (validação NSEC3 do DNSSEC entrava em laço sem fim
+  até esgotar a memória; derrubava o DNS com uma resposta montada). `lru` atualizado para 0.19
+  (avisos RUSTSEC-2026-0002 e RUSTSEC-2026-0253). `cargo audit` sem pendências.
+- Para conferir de novo: `cargo install cargo-audit && cargo audit`.
+
+## O que falta para produção
+
+1. Testar a recursão real contra a internet e comparar respostas com o Unbound (o ambiente onde foi escrito não tem acesso à porta 53).
+2. O recursor do Hickory é recente: rodar em paralelo com o Unbound antes de trocar.
+3. Limite de consultas por cliente (proteção contra cliente infectado).
+4. Vários sockets UDP na mesma porta (`SO_REUSEPORT`) para usar todos os núcleos em pico (o buffer UDP já foi aumentado).
+5. Pré-busca de nomes populares e "serve-stale" (responder do cache se a internet cair).
+6. Marcar AD nas respostas validadas por DNSSEC.
+7. Recarregar a lista de bloqueio sem reiniciar.
+8. Serviço systemd rodando sem root (`CAP_NET_BIND_SERVICE`).

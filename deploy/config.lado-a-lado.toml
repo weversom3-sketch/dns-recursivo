@@ -1,0 +1,32 @@
+# Configuração para rodar AO LADO do Unbound, sem mexer nele.
+# O Unbound continua na porta 53; este DNS fica na porta 5300 até você decidir trocar.
+
+listen = ["0.0.0.0:5300", "[::]:5300"]
+
+# Estatísticas no formato do Unbound: dns-recursivo stats 127.0.0.1:9153
+stats_listen = "127.0.0.1:9153"
+
+[acl]
+# TROQUE pelos blocos reais dos clientes do provedor (IPv4 e IPv6).
+# Quem estiver fora recebe REFUSED.
+allow = [
+  "127.0.0.0/8",
+  "::1/128",
+  # "100.64.0.0/10",   # CGNAT
+  # "203.0.113.0/24",  # bloco IPv4 público do provedor
+  # "2001:db8::/32",   # bloco IPv6 do provedor
+]
+
+[cache]
+max_entries = 500000
+max_ttl = 86400
+negative_max_ttl = 300
+
+[recursor]
+dnssec = true
+
+[blocklist]
+file = "/etc/dns-recursivo/bloqueados.txt"
+
+[limits]
+resolve_timeout_secs = 10

@@ -1,0 +1,41 @@
+# Configuração do DNS recursivo. Copie para config.toml e ajuste.
+
+# Onde o DNS escuta (UDP e TCP). Em produção, use o IP do servidor na rede dos clientes.
+listen = ["127.0.0.1:5353"]
+
+# Estatísticas por HTTP (JSON em /stats). Apague a linha para desligar.
+# Deixe só em 127.0.0.1 ou na rede de gerência.
+# stats_listen = "127.0.0.1:9153"
+
+[acl]
+# Redes que podem consultar. TROQUE pelos blocos reais dos clientes do provedor.
+# Quem estiver fora recebe REFUSED (evita virar resolvedor aberto).
+allow = [
+  "127.0.0.0/8",
+  "::1/128",
+  "100.64.0.0/10",    # CGNAT, exemplo
+  # "203.0.113.0/24", # bloco IPv4 público do provedor
+  # "2001:db8::/32",  # bloco IPv6 do provedor
+]
+
+[cache]
+max_entries = 200000   # respostas guardadas (descarta as menos usadas)
+min_ttl = 0            # segundos
+max_ttl = 86400
+negative_max_ttl = 300 # NXDOMAIN/NODATA ficam no máximo 5 min
+
+[recursor]
+dnssec = true              # valida assinaturas DNSSEC
+case_randomization = false # 0x20; alguns servidores antigos não suportam
+roots = []                 # vazio = lista embutida dos 13 servidores raiz
+deny_servers = []          # redes que nunca devem ser consultadas
+record_cache_size = 1048576
+
+[blocklist]
+# file = "/etc/dns-recursivo/bloqueados.txt"  # um domínio por linha
+
+[limits]
+resolve_timeout_secs = 10
+tcp_idle_timeout_secs = 10
+max_tcp_connections = 1024
+max_inflight_udp = 10000

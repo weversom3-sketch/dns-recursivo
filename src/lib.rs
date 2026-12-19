@@ -1,0 +1,10 @@
+//! DNS recursivo do provedor: servidor UDP/TCP com controle de acesso,
+//! cache, lista de bloqueio e métricas, sobre as bibliotecas do Hickory DNS.
+
+pub mod acl;
+pub mod blocklist;
+pub mod cache;
+pub mod config;
+pub mod metrics;
+pub mod server;
+pub mod upstream;

@@ -1,0 +1,85 @@
+# Instalação
+
+Há um pacote para cada processador. Para saber qual usar, rode `uname -m`:
+
+| `uname -m` | Pacote |
+|---|---|
+| `x86_64` | `linux-x86_64` (servidor, VPS, PC) |
+| `aarch64` | `linux-arm64` (a maioria das TV box) |
+| `armv7l` | `linux-armv7` (TV box mais antigas) |
+
+## Teste na TV box
+
+### Com Armbian ou outro Linux na TV box (recomendado)
+A TV box vira um DNS de teste na rede local, na porta 53. Assim dá para apontar
+o DNS de um celular ou PC para ela e navegar normalmente.
+```sh
+tar xzf dns-recursivo-0.1.1-linux-arm64.tar.gz
+cd dns-recursivo-0.1.1
+sh instalar.sh tvbox
+systemctl start dns-recursivo
+dig @127.0.0.1 registro.br
+```
+Depois, no celular ou PC de teste, coloque o IP da TV box como DNS.
+Para comparar com o Unbound, rode na TV box (troque pelo IP do seu Unbound):
+```sh
+sh comparar.sh dominios-teste.txt IP_DO_UNBOUND 53 127.0.0.1 53
+```
+Se o script avisar que a porta 53 está ocupada pelo systemd-resolved, ele mostra os comandos para liberar.
+
+### Com o Android original da TV box (sem instalar nada)
+Funciona como teste rápido, mas sem root o Android não abre a porta 53, então
+o DNS fica na 5300 e o teste é feito com o `dig` de um PC na mesma rede.
+No PC, com a depuração USB/rede ligada na TV box:
+```sh
+tar xzf dns-recursivo-0.1.1-linux-arm64.tar.gz
+adb connect IP_DA_TVBOX
+adb push dns-recursivo-0.1.1/dns-recursivo dns-recursivo-0.1.1/config.android.toml /data/local/tmp/
+adb shell chmod 755 /data/local/tmp/dns-recursivo
+adb shell /data/local/tmp/dns-recursivo /data/local/tmp/config.android.toml
+```
+Em outro terminal do PC:
+```sh
+dig @IP_DA_TVBOX -p 5300 registro.br
+sh comparar.sh dominios-teste.txt IP_DO_UNBOUND 53 IP_DA_TVBOX 5300
+```
+Para parar, Ctrl+C no terminal do `adb shell`.
+
+# Instalação no servidor, ao lado do Unbound
+
+Este pacote coloca o DNS em Rust na **porta 5300**, sem tocar no Unbound (que segue na 53).
+Assim dá para comparar os dois com tráfego real antes de qualquer troca.
+
+## Requisitos (servidor e TV box com Linux)
+- Linux com systemd (Debian, Ubuntu, Rocky, Alma…). O programa é estático: não precisa instalar Rust.
+- `dig` para a comparação (`apt install dnsutils` ou `dnf install bind-utils`).
+- Saída liberada para a porta 53 (UDP e TCP) na internet.
+
+## Passo a passo (como root)
+```sh
+tar xzf dns-recursivo-0.1.1-linux-x86_64.tar.gz
+cd dns-recursivo-0.1.1
+sh instalar.sh servidor
+nano /etc/dns-recursivo/config.toml     # coloque as faixas dos clientes em [acl] allow
+systemctl start dns-recursivo
+dig @127.0.0.1 -p 5300 registro.br
+sh comparar.sh dominios-teste.txt
+```
+
+## Estatísticas para o seu sistema
+`dns-recursivo stats 127.0.0.1:9153` imprime no mesmo formato do `unbound-control stats_noreset`.
+Se o seu sistema chama o `unbound-control`, basta apontar para este comando.
+
+## Depois, para trocar de vez (só quando decidir)
+1. Pare o Unbound na porta 53 ou mude ele de porta.
+2. Em `/etc/dns-recursivo/config.toml`, troque `5300` por `53` em `listen`.
+3. `systemctl restart dns-recursivo`.
+Para voltar atrás: volte a porta para 5300 e religue o Unbound.
+
+## Opcional: mais folga para picos de tráfego
+```sh
+sysctl -w net.core.rmem_max=8388608 net.core.rmem_default=8388608
+```
+
+## Remover
+`sh desinstalar.sh`
