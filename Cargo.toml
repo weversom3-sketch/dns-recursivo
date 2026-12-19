@@ -1,12 +1,12 @@
 [package]
 name = "revolution-dns"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 
 [dependencies]
 # 0.26.x: corrige RUSTSEC-2026-0118 (laço sem fim na validação NSEC3 do DNSSEC).
 # Na 0.26 o recursor passou a ficar dentro do hickory-resolver (feature "recursor").
-hickory-proto = "0.26.4"
+hickory-proto = { version = "0.26.4", features = ["dnssec-ring"] }
 hickory-net = "0.26.4"
 hickory-resolver = { version = "0.26.4", features = ["recursor", "dnssec-ring"] }
 tokio = { version = "1", features = ["full"] }

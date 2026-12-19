@@ -79,7 +79,7 @@ use `CARGO_TARGET_DIR=/outro/lugar cargo build`.
 ## Testes
 
 ```bash
-cargo test                                         # 32 testes (unidade + ponta a ponta)
+cargo test                                         # 33 testes (unidade + ponta a ponta)
 cargo run --release --example carga -- 50 4000 5000  # carga local com cache
 ```
 
@@ -116,6 +116,7 @@ Para gerar o pacote de novo: `sh deploy/empacotar.sh` (os requisitos estão no c
   RUSTSEC-2026-0118 / RUSTSEC-2026-0120 (validação NSEC3 do DNSSEC entrava em laço sem fim
   até esgotar a memória; derrubava o DNS com uma resposta montada). `lru` atualizado para 0.19
   (avisos RUSTSEC-2026-0002 e RUSTSEC-2026-0253). `cargo audit` sem pendências.
+- 0.3.1 (19/12/2026): bit AD nas respostas validadas pelo DNSSEC (quando o cliente pede, como o Unbound); `listen_automatic` confere os IPs a cada segundo, para atender logo o IP compartilhado do keepalived; a troca reinicia o serviço.
 - 0.3.0 (19/12/2026): dnstap, serve-expired, prefetch, `listen_automatic`, respostas mínimas e rodízio, modo `producao` com troca e volta para o Unbound.
 - 0.2.0 (19/12/2026): projeto renomeado para Revolution DNS (programa `revolution-dns`, serviço, comandos e pastas). O instalador troca uma instalação antiga `dns-recursivo` pela nova e mantém a configuração.
 - 0.1.2 (19/12/2026): o instalador da TV box libera a porta 53 do systemd-resolved (pergunta antes).

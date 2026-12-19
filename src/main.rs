@@ -152,7 +152,8 @@ async fn run() -> Result<(), String> {
         let r2 = resolver.clone();
         tasks.push(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                // A cada segundo: quando o IP compartilhado (keepalived) chega, já começa a atender.
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = escutar_automatico(porta, &r2, &mut ja);
             }
         }));
@@ -215,6 +216,7 @@ fn bind_pair(addr: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
 
 /// Abre UDP e TCP na porta em cada IP da máquina ainda não aberto, para responder
 /// pelo mesmo IP em que a consulta chegou (equivale ao interface-automatic do Unbound).
+/// Chamada a cada segundo, para pegar logo um IP que o keepalived acabou de pôr na máquina.
 /// IPv6 de enlace (fe80::) fica de fora. Devolve quantos endereços estão abertos.
 fn escutar_automatico(porta: u16, resolver: &Arc<Resolver>, ja: &mut HashSet<IpAddr>) -> Result<usize, String> {
     let ifs = if_addrs::get_if_addrs().map_err(|e| format!("não consegui listar os IPs da máquina: {e}"))?;
@@ -237,7 +239,14 @@ fn escutar_automatico(porta: u16, resolver: &Arc<Resolver>, ja: &mut HashSet<IpA
                 tokio::spawn(server::serve_tcp(tcp, resolver.clone()));
                 ja.insert(ip);
             }
-            Err(e) => tracing::warn!(addr = %sa, %e, "não consegui abrir"),
+            Err(e) => {
+                // Avisa uma vez por endereço, para o log não encher a cada segundo.
+                static AVISADOS: std::sync::OnceLock<std::sync::Mutex<HashSet<SocketAddr>>> = std::sync::OnceLock::new();
+                let mut av = AVISADOS.get_or_init(Default::default).lock().unwrap();
+                if av.insert(sa) {
+                    tracing::warn!(addr = %sa, %e, "não consegui abrir (tento de novo a cada segundo)");
+                }
+            }
         }
     }
     Ok(ja.len())

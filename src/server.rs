@@ -204,6 +204,10 @@ impl Resolver {
             m.nodata.fetch_add(1, Relaxed);
         }
         resp.metadata.response_code = answer.rcode;
+        // AD (dados autênticos): só quando o DNSSEC validou tudo e o cliente pediu (DO ou AD), como o Unbound.
+        if (dnssec_ok || req.metadata.authentic_data) && tudo_seguro(&answer.answers, &answer.authority) {
+            resp.metadata.authentic_data = true;
+        }
         let mut answers = answer.answers;
         if self.respostas.rodizio && answers.len() > 1 {
             girar(&mut answers, self.rodizio.fetch_add(1, Relaxed));
@@ -322,6 +326,20 @@ impl Resolver {
         m.observe_latency(started.elapsed());
         Some(bytes)
     }
+}
+
+/// Todos os registros da resposta (ou, sem resposta, da autoridade) validados pelo DNSSEC.
+fn tudo_seguro(answers: &[hickory_proto::rr::Record], autoridade: &[hickory_proto::rr::Record]) -> bool {
+    use hickory_proto::dnssec::Proof;
+    let base = if answers.is_empty() { autoridade } else { answers };
+    let mut algum = false;
+    for r in base.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
+        if r.proof != Proof::Secure {
+            return false;
+        }
+        algum = true;
+    }
+    algum
 }
 
 /// Gira a ordem dentro de cada grupo seguido de registros com o mesmo nome e tipo

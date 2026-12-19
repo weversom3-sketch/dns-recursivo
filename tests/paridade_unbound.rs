@@ -24,6 +24,7 @@ struct Falso {
     chamadas: AtomicUsize,
     falhar: AtomicBool,
     ttl: u32,
+    seguro: bool,
 }
 
 #[async_trait]
@@ -34,7 +35,15 @@ impl Upstream for Falso {
             return Answer::servfail();
         }
         let n = q.name().clone();
-        let answers = (1..=3).map(|i| Record::from_rdata(n.clone(), self.ttl, RData::A(A::new(192, 0, 2, i)))).collect();
+        let answers = (1..=3)
+            .map(|i| {
+                let mut r = Record::from_rdata(n.clone(), self.ttl, RData::A(A::new(192, 0, 2, i)));
+                if self.seguro {
+                    r.proof = hickory_proto::dnssec::Proof::Secure;
+                }
+                r
+            })
+            .collect();
         let ns = Record::from_rdata(
             Name::from_str("exemplo.com.").unwrap(),
             self.ttl,
@@ -66,8 +75,18 @@ async fn subir(falso: Arc<Falso>, cache: CacheConfig, resp: OpcoesResposta, dnst
 }
 
 async fn consultar(addr: SocketAddr, nome: &str) -> (Message, Vec<u8>, SocketAddr) {
+    consultar_do(addr, nome, false).await
+}
+
+async fn consultar_do(addr: SocketAddr, nome: &str, dnssec_ok: bool) -> (Message, Vec<u8>, SocketAddr) {
     let mut m = Message::new(4242, MessageType::Query, OpCode::Query);
     m.metadata.recursion_desired = true;
+    if dnssec_ok {
+        let mut e = hickory_proto::op::Edns::new();
+        e.set_max_payload(1232);
+        e.set_dnssec_ok(true);
+        m.set_edns(e);
+    }
     m.add_query(Query::query(Name::from_str(nome).unwrap(), RecordType::A));
     let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let eu = s.local_addr().unwrap();
@@ -78,7 +97,7 @@ async fn consultar(addr: SocketAddr, nome: &str) -> (Message, Vec<u8>, SocketAdd
 }
 
 fn falso(ttl: u32) -> Arc<Falso> {
-    Arc::new(Falso { chamadas: AtomicUsize::new(0), falhar: AtomicBool::new(false), ttl })
+    Arc::new(Falso { chamadas: AtomicUsize::new(0), falhar: AtomicBool::new(false), ttl, seguro: false })
 }
 
 #[tokio::test]
@@ -132,6 +151,19 @@ async fn sem_minimas_vai_a_autoridade() {
     let addr = subir(f, CacheConfig::default(), OpcoesResposta::default(), None).await;
     let (r, _, _) = consultar(addr, "x.exemplo.com.").await;
     assert_eq!(r.authorities.len(), 1);
+}
+
+#[tokio::test]
+async fn bit_ad_quando_o_dnssec_validou_e_o_cliente_pediu() {
+    let f = Arc::new(Falso { chamadas: AtomicUsize::new(0), falhar: AtomicBool::new(false), ttl: 300, seguro: true });
+    let addr = subir(f, CacheConfig::default(), OpcoesResposta::default(), None).await;
+    let (r, _, _) = consultar_do(addr, "seguro.exemplo.com.", true).await;
+    assert!(r.metadata.authentic_data, "com DO e tudo validado: AD");
+    let (r, _, _) = consultar_do(addr, "seguro.exemplo.com.", false).await;
+    assert!(!r.metadata.authentic_data, "sem DO: sem AD");
+    let addr2 = subir(falso(300), CacheConfig::default(), OpcoesResposta::default(), None).await;
+    let (r, _, _) = consultar_do(addr2, "inseguro.exemplo.com.", true).await;
+    assert!(!r.metadata.authentic_data, "sem validação: sem AD");
 }
 
 #[tokio::test]

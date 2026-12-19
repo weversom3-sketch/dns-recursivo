@@ -23,7 +23,7 @@ voltar() {
 
 echo "Parando o Unbound e ligando o Revolution DNS..."
 systemctl stop unbound
-if ! systemctl start revolution-dns; then voltar; fi
+if ! systemctl restart revolution-dns; then voltar; fi
 
 OK=0
 for i in 1 2 3 4 5 6 7 8 9 10; do
