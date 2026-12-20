@@ -103,12 +103,30 @@ pub struct RecursorSection {
     pub roots: Vec<String>,
     /// Redes que o recursor nunca consulta (as privadas já são bloqueadas).
     pub deny_servers: Vec<String>,
+    /// Respostas guardadas dentro do recursor. Com DNSSEC são dois caches desse tamanho.
     pub record_cache_size: usize,
+    /// IPv6 para falar com os servidores lá fora: "auto" (confere sozinho), "sim" ou "nao".
+    pub ipv6: String,
+    /// true: desiste quando um pedaço do nome responde NXDOMAIN (RFC 8020 estrita).
+    /// false, o padrão, como o Unbound: tenta o nome completo (há servidores que erram nisso).
+    pub qname_estrita: bool,
+    /// Domínios tratados como sem DNSSEC, como o domain-insecure do Unbound. Para domínios
+    /// não assinados cujo servidor responde fora do padrão e a validação erra (ex.: ovscdns.com).
+    pub dominios_inseguros: Vec<String>,
 }
 
 impl Default for RecursorSection {
     fn default() -> Self {
-        Self { dnssec: true, case_randomization: false, roots: vec![], deny_servers: vec![], record_cache_size: 1_048_576 }
+        Self {
+            dnssec: true,
+            case_randomization: false,
+            roots: vec![],
+            deny_servers: vec![],
+            record_cache_size: 50_000,
+            ipv6: "auto".into(),
+            qname_estrita: false,
+            dominios_inseguros: vec![],
+        }
     }
 }
 

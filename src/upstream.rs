@@ -3,11 +3,19 @@
 
 use async_trait::async_trait;
 use hickory_net::runtime::TokioRuntimeProvider;
+use hickory_net::{DnsError, NetError};
+use hickory_proto::dnssec::Proof;
 use hickory_proto::op::{Query, ResponseCode};
-use hickory_proto::rr::Record;
-use hickory_resolver::recursor::{DnssecConfig, DnssecPolicy, Recursor, RecursorOptions as HickoryOptions};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::recursor::{
+    DnssecConfig, DnssecPolicy, QNameMinimization, Recursor, RecursorError, RecursorOptions as HickoryOptions,
+};
 use ipnet::IpNet;
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// Resultado de uma resolução, já no formato que o servidor devolve.
@@ -42,6 +50,7 @@ pub const ROOT_HINTS: &[&str] = &[
     "2001:7fe::53", "2001:503:c27::2:30", "2001:7fd::1", "2001:500:9f::42", "2001:dc3::35",
 ];
 
+#[derive(Clone)]
 pub struct RecursorOptions {
     pub roots: Vec<IpAddr>,
     pub dnssec_validate: bool,
@@ -49,34 +58,118 @@ pub struct RecursorOptions {
     /// Redes que o recursor nunca deve consultar (além das privadas, que já ficam de fora).
     pub deny_servers: Vec<IpNet>,
     pub record_cache_size: usize,
+    /// Desiste quando um pedaço do nome responde NXDOMAIN (RFC 8020 estrita).
+    pub qname_estrita: bool,
+    /// Domínios tratados como sem DNSSEC (domain-insecure do Unbound), em minúsculas.
+    pub dominios_inseguros: Vec<Name>,
 }
 
+type HickoryRecursor = Recursor<TokioRuntimeProvider>;
+
 pub struct RecursorUpstream {
-    recursor: Recursor<TokioRuntimeProvider>,
+    opts: RecursorOptions,
+    recursor: RwLock<Arc<HickoryRecursor>>,
+    ipv6: AtomicBool,
 }
 
 impl RecursorUpstream {
     pub fn new(opts: RecursorOptions) -> Result<Self, String> {
-        let policy = if opts.dnssec_validate {
-            // Âncora de confiança embutida (chave da raiz da IANA).
-            DnssecPolicy::ValidateWithStaticKey(DnssecConfig::default())
-        } else {
-            DnssecPolicy::SecurityUnaware
-        };
-        let mut options = HickoryOptions {
-            case_randomization: opts.case_randomization,
-            response_cache_size: opts.record_cache_size as u64,
-            ..HickoryOptions::default()
-        };
-        // Mantém a lista recomendada (redes privadas etc.) e acrescenta as do provedor.
-        options.deny_server.extend(opts.deny_servers);
-        let recursor = Recursor::new(&opts.roots, policy, None, options, TokioRuntimeProvider::new())
-            .map_err(|e| format!("erro ao criar o recursor: {e}"))?;
-        Ok(Self { recursor })
+        Self::com_ipv6(opts, true)
+    }
+
+    /// Cria o recursor já sabendo se o IPv6 sai para a internet.
+    pub fn com_ipv6(opts: RecursorOptions, ipv6: bool) -> Result<Self, String> {
+        let recursor = Arc::new(criar_recursor(&opts, ipv6)?);
+        Ok(Self { opts, recursor: RwLock::new(recursor), ipv6: AtomicBool::new(ipv6) })
     }
 
     pub fn is_validating(&self) -> bool {
-        self.recursor.is_validating()
+        self.atual().is_validating()
+    }
+
+    pub fn ipv6_em_uso(&self) -> bool {
+        self.ipv6.load(Relaxed)
+    }
+
+    /// Liga ou desliga o IPv6 na saída. Troca o recursor (o cache dele recomeça;
+    /// o cache de respostas do servidor continua).
+    pub fn usar_ipv6(&self, ipv6: bool) -> Result<(), String> {
+        if self.ipv6.load(Relaxed) == ipv6 {
+            return Ok(());
+        }
+        let novo = Arc::new(criar_recursor(&self.opts, ipv6)?);
+        *self.recursor.write().unwrap() = novo;
+        self.ipv6.store(ipv6, Relaxed);
+        Ok(())
+    }
+
+    /// Todos os registros marcados como inválidos estão em domínios declarados sem DNSSEC?
+    fn bogus_so_em_inseguros(&self, registros: &[Record]) -> bool {
+        let lista = &self.opts.dominios_inseguros;
+        !lista.is_empty()
+            && registros
+                .iter()
+                .filter(|r| r.proof == Proof::Bogus)
+                .all(|r| lista.iter().any(|d| d.zone_of(&r.name.to_lowercase())))
+    }
+
+    fn atual(&self) -> Arc<HickoryRecursor> {
+        self.recursor.read().unwrap().clone()
+    }
+
+    /// Raízes IPv6 da lista em uso (para conferir se o IPv6 sai).
+    pub fn raizes_ipv6(&self) -> Vec<IpAddr> {
+        self.opts.roots.iter().copied().filter(IpAddr::is_ipv6).collect()
+    }
+}
+
+fn criar_recursor(opts: &RecursorOptions, ipv6: bool) -> Result<HickoryRecursor, String> {
+    let policy = if opts.dnssec_validate {
+        // Âncora de confiança embutida (chave da raiz da IANA).
+        DnssecPolicy::ValidateWithStaticKey(DnssecConfig::default())
+    } else {
+        DnssecPolicy::SecurityUnaware
+    };
+    let mut options = HickoryOptions {
+        case_randomization: opts.case_randomization,
+        response_cache_size: opts.record_cache_size as u64,
+        qname_minimization: if opts.qname_estrita { QNameMinimization::Strict } else { QNameMinimization::Relaxed },
+        ..HickoryOptions::default()
+    };
+    // Mantém a lista recomendada (redes privadas etc.) e acrescenta as do provedor.
+    options.deny_server.extend(opts.deny_servers.iter().copied());
+    let raizes: Vec<IpAddr> = if ipv6 {
+        opts.roots.clone()
+    } else {
+        // Sem IPv6 na saída: nenhum servidor IPv6, nem raiz. Senão cada tentativa
+        // por IPv6 espera o tempo esgotar e a resposta vira SERVFAIL.
+        options.deny_server.push("::/0".parse().unwrap());
+        opts.roots.iter().copied().filter(IpAddr::is_ipv4).collect()
+    };
+    Recursor::new(&raizes, policy, None, options, TokioRuntimeProvider::new())
+        .map_err(|e| format!("erro ao criar o recursor: {e}"))
+}
+
+/// Confere se o IPv6 sai para a internet: pergunta ". NS" às raízes IPv6.
+/// Basta uma responder dentro do prazo.
+pub async fn ipv6_sai(raizes: &[IpAddr], prazo: Duration) -> bool {
+    use tokio::net::UdpSocket;
+    // Consulta fixa: id 0x5256, sem recursão, ". IN NS".
+    const PERGUNTA: [u8; 17] = [0x52, 0x56, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+    let Ok(sock) = UdpSocket::bind("[::]:0").await else {
+        return false;
+    };
+    for r in raizes.iter().take(4) {
+        let _ = sock.send_to(&PERGUNTA, (*r, 53)).await;
+    }
+    let mut buf = [0u8; 2048];
+    let fim = tokio::time::Instant::now() + prazo;
+    loop {
+        match tokio::time::timeout_at(fim, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, de))) if n >= 12 && buf[0] == 0x52 && buf[1] == 0x56 && raizes.contains(&de.ip()) => return true,
+            Ok(Ok(_)) => continue,
+            _ => return false,
+        }
     }
 }
 
@@ -91,43 +184,138 @@ pub fn algum_bogus(registros: &[Record]) -> bool {
 #[async_trait]
 impl Upstream for RecursorUpstream {
     async fn resolve(&self, query: Query, dnssec_ok: bool) -> Answer {
-        match self.recursor.resolve(query.clone(), Instant::now(), dnssec_ok).await {
-            Ok(msg) if algum_bogus(&msg.answers) => {
-                // Como o Unbound: assinatura DNSSEC quebrada vira SERVFAIL, nunca resposta.
-                tracing::debug!(name = %query.name(), "DNSSEC inválido (bogus), respondendo SERVFAIL");
-                Answer::servfail()
-            }
-            Ok(msg) => {
-                let rcode = msg.metadata.response_code;
-                let ttl = msg
-                    .answers
-                    .iter()
-                    .map(|r| r.ttl)
-                    .min()
-                    .unwrap_or(NEGATIVE_TTL_SEM_SOA);
-                Answer {
-                    rcode,
-                    answers: msg.answers,
-                    // Na autoridade, registro inválido só sai da resposta (o Unbound também limpa).
-                    authority: msg.authorities.into_iter().filter(|r| r.proof != hickory_proto::dnssec::Proof::Bogus).collect(),
-                    ttl: Duration::from_secs(ttl as u64),
+        self.resolver_uma(query, dnssec_ok, 0).await
+    }
+}
+
+/// Quantos apelidos (CNAME) seguimos por conta própria, no máximo.
+const MAX_CNAME_PROPRIO: u8 = 8;
+
+/// A biblioteca recusou uma resposta negativa por falta de prova DNSSEC?
+fn negativa_bogus(e: &RecursorError) -> bool {
+    matches!(e, RecursorError::Net(NetError::Dns(DnsError::Nsec { proof: Proof::Bogus, .. })))
+}
+
+impl RecursorUpstream {
+    fn resolver_uma(
+        &self,
+        query: Query,
+        dnssec_ok: bool,
+        profundidade: u8,
+    ) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+        Box::pin(async move {
+            match self.atual().resolve(query.clone(), Instant::now(), dnssec_ok).await {
+                Ok(msg) if algum_bogus(&msg.answers) && !self.bogus_so_em_inseguros(&msg.answers) => {
+                    // Como o Unbound: assinatura DNSSEC quebrada vira SERVFAIL, nunca resposta.
+                    let invalidos: Vec<String> = msg
+                        .answers
+                        .iter()
+                        .filter(|r| r.proof == Proof::Bogus)
+                        .map(|r| format!("{} {}", r.name, r.record_type()))
+                        .collect();
+                    tracing::debug!(name = %query.name(), ?invalidos, "DNSSEC inválido (bogus), respondendo SERVFAIL");
+                    Answer::servfail()
+                }
+                Ok(mut msg) => {
+                    // Domínio declarado sem DNSSEC: a marca de inválido não vale, vira inseguro.
+                    for r in msg.answers.iter_mut().filter(|r| r.proof == Proof::Bogus) {
+                        r.proof = Proof::Insecure;
+                    }
+                    let rcode = msg.metadata.response_code;
+                    let ttl = msg.answers.iter().map(|r| r.ttl).min().unwrap_or(NEGATIVE_TTL_SEM_SOA);
+                    Answer {
+                        rcode,
+                        answers: msg.answers,
+                        // Na autoridade, registro inválido só sai da resposta (o Unbound também limpa).
+                        authority: msg
+                            .authorities
+                            .into_iter()
+                            .filter(|r| r.proof != hickory_proto::dnssec::Proof::Bogus)
+                            .collect(),
+                        ttl: Duration::from_secs(ttl as u64),
+                    }
+                }
+                Err(e) if e.is_nx_domain() || e.is_no_records_found() => {
+                    let rcode = if e.is_nx_domain() { ResponseCode::NXDomain } else { ResponseCode::NoError };
+                    let soa = e.into_soa();
+                    let ttl = soa
+                        .as_ref()
+                        // RFC 2308: o TTL negativo é o menor entre o TTL do SOA e o campo minimum.
+                        .map(|s| s.ttl.min(s.data.minimum))
+                        .unwrap_or(NEGATIVE_TTL_SEM_SOA);
+                    let authority = soa.map(|s| vec![s.into_record_of_rdata()]).unwrap_or_default();
+                    Answer { rcode, answers: vec![], authority, ttl: Duration::from_secs(ttl as u64) }
+                }
+                Err(e)
+                    if negativa_bogus(&e)
+                        && query.query_type() != RecordType::CNAME
+                        && profundidade < MAX_CNAME_PROPRIO =>
+                {
+                    // A biblioteca erra quando o nome é um apelido (CNAME) numa zona assinada e o
+                    // destino, em outra zona, não tem o tipo pedido (ex.: www.taboola.com AAAA):
+                    // ela procura a prova NSEC na zona do apelido e marca tudo como forjado.
+                    // O Unbound valida cada parte na sua zona; fazemos o mesmo: o apelido validado
+                    // aqui e o destino validado na consulta seguinte. Negativa forjada de verdade
+                    // continua SERVFAIL, porque o destino também passa pela validação.
+                    self.seguir_cname(query, dnssec_ok, profundidade).await
+                }
+                Err(e) => {
+                    tracing::debug!(%e, name = %query.name(), "falha na resolução");
+                    Answer::servfail()
                 }
             }
-            Err(e) if e.is_nx_domain() || e.is_no_records_found() => {
-                let rcode = if e.is_nx_domain() { ResponseCode::NXDomain } else { ResponseCode::NoError };
-                let soa = e.into_soa();
-                let ttl = soa
-                    .as_ref()
-                    // RFC 2308: o TTL negativo é o menor entre o TTL do SOA e o campo minimum.
-                    .map(|s| s.ttl.min(s.data.minimum))
-                    .unwrap_or(NEGATIVE_TTL_SEM_SOA);
-                let authority = soa.map(|s| vec![s.into_record_of_rdata()]).unwrap_or_default();
-                Answer { rcode, answers: vec![], authority, ttl: Duration::from_secs(ttl as u64) }
+        })
+    }
+
+    async fn seguir_cname(&self, query: Query, dnssec_ok: bool, profundidade: u8) -> Answer {
+        let mut q = query.clone();
+        q.set_query_type(RecordType::CNAME);
+        let Ok(msg) = self.atual().resolve(q, Instant::now(), dnssec_ok).await else {
+            return Answer::servfail();
+        };
+        if algum_bogus(&msg.answers) {
+            return Answer::servfail();
+        }
+        let cnames: Vec<Record> = msg
+            .answers
+            .into_iter()
+            .filter(|r| {
+                r.name == *query.name()
+                    && (r.record_type() == RecordType::CNAME || r.record_type() == RecordType::RRSIG)
+            })
+            .collect();
+        let Some(destino) = cnames.iter().find_map(|r| match &r.data {
+            RData::CNAME(c) => Some(c.0.clone()),
+            _ => None,
+        }) else {
+            // Não é apelido: a negativa forjada vale.
+            tracing::debug!(name = %query.name(), "negativa DNSSEC inválida (bogus), respondendo SERVFAIL");
+            return Answer::servfail();
+        };
+        let mut qd = query.clone();
+        qd.set_name(destino);
+        let fim = self.resolver_uma(qd, dnssec_ok, profundidade + 1).await;
+        if fim.rcode == ResponseCode::ServFail {
+            return fim;
+        }
+        let ttl_cname = cnames.iter().map(|r| r.ttl).min().unwrap_or(0);
+        // A resposta só sai marcada como validada (bit AD) se o destino também foi validado.
+        let base = if fim.answers.is_empty() { &fim.authority } else { &fim.answers };
+        let destino_seguro = !base.is_empty() && base.iter().all(|r| r.proof == Proof::Secure);
+        let mut answers = cnames;
+        if !destino_seguro {
+            for r in &mut answers {
+                if r.proof == Proof::Secure {
+                    r.proof = Proof::Insecure;
+                }
             }
-            Err(e) => {
-                tracing::debug!(%e, name = %query.name(), "falha na resolução");
-                Answer::servfail()
-            }
+        }
+        answers.extend(fim.answers);
+        Answer {
+            rcode: fim.rcode,
+            answers,
+            authority: fim.authority,
+            ttl: fim.ttl.min(Duration::from_secs(ttl_cname as u64)),
         }
     }
 }

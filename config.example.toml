@@ -29,7 +29,10 @@ dnssec = true              # valida assinaturas DNSSEC
 case_randomization = false # 0x20; alguns servidores antigos não suportam
 roots = []                 # vazio = lista embutida dos 13 servidores raiz
 deny_servers = []          # redes que nunca devem ser consultadas
-record_cache_size = 1048576
+record_cache_size = 50000   # respostas no cache interno do recursor (com DNSSEC são dois desse tamanho)
+ipv6 = "auto"              # "auto": confere a cada 30 s se o IPv6 sai e, se não, usa só IPv4; "sim" ou "nao" fixam
+qname_estrita = false      # true: desiste quando um pedaço do nome diz NXDOMAIN (alguns servidores erram nisso)
+dominios_inseguros = []    # como o domain-insecure do Unbound: domínios sem DNSSEC cuja validação erra (ex.: "ovscdns.com")
 
 [blocklist]
 # file = "/etc/revolution-dns/bloqueados.txt"  # um domínio por linha
