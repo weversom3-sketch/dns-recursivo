@@ -83,10 +83,20 @@ impl RecursorUpstream {
 /// TTL usado em respostas negativas quando não há SOA.
 const NEGATIVE_TTL_SEM_SOA: u32 = 30;
 
+/// Algum registro da resposta falhou na validação DNSSEC?
+pub fn algum_bogus(registros: &[Record]) -> bool {
+    registros.iter().any(|r| r.proof == hickory_proto::dnssec::Proof::Bogus)
+}
+
 #[async_trait]
 impl Upstream for RecursorUpstream {
     async fn resolve(&self, query: Query, dnssec_ok: bool) -> Answer {
         match self.recursor.resolve(query.clone(), Instant::now(), dnssec_ok).await {
+            Ok(msg) if algum_bogus(&msg.answers) => {
+                // Como o Unbound: assinatura DNSSEC quebrada vira SERVFAIL, nunca resposta.
+                tracing::debug!(name = %query.name(), "DNSSEC inválido (bogus), respondendo SERVFAIL");
+                Answer::servfail()
+            }
             Ok(msg) => {
                 let rcode = msg.metadata.response_code;
                 let ttl = msg
@@ -98,7 +108,8 @@ impl Upstream for RecursorUpstream {
                 Answer {
                     rcode,
                     answers: msg.answers,
-                    authority: msg.authorities,
+                    // Na autoridade, registro inválido só sai da resposta (o Unbound também limpa).
+                    authority: msg.authorities.into_iter().filter(|r| r.proof != hickory_proto::dnssec::Proof::Bogus).collect(),
                     ttl: Duration::from_secs(ttl as u64),
                 }
             }
@@ -118,5 +129,26 @@ impl Upstream for RecursorUpstream {
                 Answer::servfail()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::dnssec::Proof;
+    use hickory_proto::rr::{Name, RData, rdata::A};
+
+    fn registro(proof: Proof) -> Record {
+        let mut r = Record::from_rdata(Name::from_ascii("exemplo.test.").unwrap(), 300, RData::A(A::new(192, 0, 2, 1)));
+        r.proof = proof;
+        r
+    }
+
+    #[test]
+    fn resposta_com_registro_bogus_e_detectada() {
+        assert!(!algum_bogus(&[registro(Proof::Secure), registro(Proof::Insecure)]));
+        assert!(!algum_bogus(&[registro(Proof::Indeterminate)]));
+        assert!(algum_bogus(&[registro(Proof::Secure), registro(Proof::Bogus)]));
+        assert!(!algum_bogus(&[]));
     }
 }
