@@ -191,4 +191,15 @@ mod tests {
         assert_eq!(a.listen, vec!["0.0.0.0:5300".to_string()]);
         assert!(a.blocklist.file.is_none());
     }
+
+    #[test]
+    fn recursor_padroes_e_opcoes_novas() {
+        let c = super::Config::parse("listen = [\"127.0.0.1:53\"]\n[acl]\nallow = [\"127.0.0.0/8\"]").unwrap();
+        assert_eq!(c.recursor.ipv6, "auto");
+        assert!(!c.recursor.qname_estrita);
+        assert_eq!(c.recursor.record_cache_size, 50_000);
+        assert!(c.recursor.dominios_inseguros.is_empty());
+        let t = super::Config::parse(include_str!("../deploy/config.tvbox.toml")).unwrap();
+        assert_eq!(t.recursor.dominios_inseguros, vec!["ovscdns.com".to_string()]);
+    }
 }

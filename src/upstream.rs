@@ -332,6 +332,47 @@ mod tests {
         r
     }
 
+    fn upstream_com_inseguros(lista: &[&str]) -> RecursorUpstream {
+        let opts = RecursorOptions {
+            roots: vec!["198.41.0.4".parse().unwrap()],
+            dnssec_validate: true,
+            case_randomization: false,
+            deny_servers: vec![],
+            record_cache_size: 100,
+            qname_estrita: false,
+            dominios_inseguros: lista.iter().map(|d| Name::from_ascii(d).unwrap().to_lowercase()).collect(),
+        };
+        RecursorUpstream::com_ipv6(opts, false).unwrap()
+    }
+
+    fn bogus_em(nome: &str) -> Record {
+        let mut r = Record::from_rdata(Name::from_ascii(nome).unwrap(), 300, RData::A(A::new(192, 0, 2, 1)));
+        r.proof = Proof::Bogus;
+        r
+    }
+
+    #[tokio::test]
+    async fn bogus_so_vale_dentro_dos_dominios_inseguros() {
+        let u = upstream_com_inseguros(&["ovscdns.com"]);
+        assert!(u.bogus_so_em_inseguros(&[bogus_em("1306379396.ovslegodl.sched.OVSCDNS.com.")]));
+        assert!(u.bogus_so_em_inseguros(&[bogus_em("ovscdns.com."), registro(Proof::Secure)]));
+        // Um inválido fora da lista derruba a resposta inteira.
+        assert!(!u.bogus_so_em_inseguros(&[bogus_em("a.ovscdns.com."), bogus_em("exemplo.test.")]));
+        // Parecido no fim não é subdomínio.
+        assert!(!u.bogus_so_em_inseguros(&[bogus_em("xovscdns.com.")]));
+        assert!(!upstream_com_inseguros(&[]).bogus_so_em_inseguros(&[bogus_em("a.ovscdns.com.")]));
+    }
+
+    #[tokio::test]
+    async fn sem_ipv6_o_recursor_e_trocado() {
+        let u = upstream_com_inseguros(&[]);
+        assert!(!u.ipv6_em_uso());
+        u.usar_ipv6(true).unwrap();
+        assert!(u.ipv6_em_uso());
+        u.usar_ipv6(false).unwrap();
+        assert!(!u.ipv6_em_uso());
+    }
+
     #[test]
     fn resposta_com_registro_bogus_e_detectada() {
         assert!(!algum_bogus(&[registro(Proof::Secure), registro(Proof::Insecure)]));
