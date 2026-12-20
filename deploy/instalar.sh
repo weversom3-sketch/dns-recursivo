@@ -82,6 +82,34 @@ liberar_stub() {
   fi
 }
 
+# ---------- modo producao: scripts da máquina que conferem o serviço "unbound" ----------
+# Teste de saúde do keepalived, coleta do painel etc. costumam fazer
+# "systemctl is-active -q unbound". Para eles aceitarem também o Revolution DNS,
+# sem ninguém mexer à mão, troca só as formas seguras
+#   systemctl is-active -q unbound || ...      e      if systemctl is-active -q unbound; then
+# por "unbound || revolution-dns". Guarda uma cópia (.antes-revolution-dns) e
+# não mexe em linha que já cita o revolution-dns. Com o Unbound de volta, continuam valendo.
+ajustar_scripts_unbound() {
+  for f in /usr/local/sbin/* /usr/local/bin/* /etc/keepalived/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in *.antes-revolution-dns|/usr/local/sbin/unbound-control|/usr/local/bin/revolution-dns*) continue ;; esac
+    head -c 2 "$f" 2>/dev/null | grep -q '#!' || continue
+    grep -q 'systemctl is-active -q unbound' "$f" || continue
+    novo=$(mktemp)
+    sed -e '/revolution-dns/b' \
+        -e 's/^\([[:space:]]*\)systemctl is-active -q unbound ||/\1{ systemctl is-active -q unbound || systemctl is-active -q revolution-dns; } ||/' \
+        -e 's/^\([[:space:]]*\)if systemctl is-active -q unbound; then/\1if systemctl is-active -q unbound || systemctl is-active -q revolution-dns; then/' \
+        "$f" > "$novo"
+    if cmp -s "$f" "$novo"; then rm -f "$novo"; continue; fi
+    if sh -n "$novo" 2>/dev/null; then
+      [ -e "$f.antes-revolution-dns" ] || cp -p "$f" "$f.antes-revolution-dns"
+      cat "$novo" > "$f"
+      echo "Ajustado para aceitar o Revolution DNS: $f (cópia em $f.antes-revolution-dns)"
+    fi
+    rm -f "$novo"
+  done
+}
+
 # ---------- modo producao: lê a configuração do Unbound desta máquina ----------
 UB_DIR=${REVDNS_UNBOUND_DIR:-/etc/unbound}
 ub_fontes() { ls "$UB_DIR/unbound.conf" "$UB_DIR"/unbound.conf.d/*.conf 2>/dev/null || true; }
@@ -228,6 +256,7 @@ if [ "$MODO" = producao ]; then
     install -d -m 0755 /usr/local/sbin
     install -m 0755 ./unbound-control-compat.sh /usr/local/sbin/unbound-control
   fi
+  ajustar_scripts_unbound
   systemctl daemon-reload
   # Não liga sozinho: quem liga é o revolution-dns-trocar, depois de parar o Unbound.
   systemctl disable revolution-dns >/dev/null 2>&1 || true
