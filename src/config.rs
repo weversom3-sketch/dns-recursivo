@@ -206,6 +206,6 @@ mod tests {
         assert!(c.recursor.dominios_inseguros.is_empty());
         assert_eq!(c.recursor.limite_recursao, 64);
         let t = super::Config::parse(include_str!("../deploy/config.tvbox.toml")).unwrap();
-        assert_eq!(t.recursor.dominios_inseguros, vec!["ovscdns.com".to_string()]);
+        assert_eq!(t.recursor.dominios_inseguros, ["ovscdns.com", "ovscdns.net", "dnsv1.com", "dnsv1.com.cn", "apdcdn.com", "myqcloud.com"].map(String::from).to_vec());
     }
 }
