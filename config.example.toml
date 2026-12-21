@@ -33,6 +33,7 @@ record_cache_size = 50000   # respostas no cache interno do recursor (com DNSSEC
 ipv6 = "auto"              # "auto": confere a cada 30 s se o IPv6 sai e, se não, usa só IPv4; "sim" ou "nao" fixam
 qname_estrita = false      # true: desiste quando um pedaço do nome diz NXDOMAIN (alguns servidores erram nisso)
 dominios_inseguros = []    # como o domain-insecure do Unbound: domínios sem DNSSEC cuja validação erra (ex.: "ovscdns.com")
+limite_recursao = 64        # etapas para resolver um nome (apelidos + pedaços do nome); 24, o da biblioteca, falhava no SharePoint
 
 [blocklist]
 # file = "/etc/revolution-dns/bloqueados.txt"  # um domínio por linha

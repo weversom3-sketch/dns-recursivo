@@ -113,6 +113,10 @@ pub struct RecursorSection {
     /// Domínios tratados como sem DNSSEC, como o domain-insecure do Unbound. Para domínios
     /// não assinados cujo servidor responde fora do padrão e a validação erra (ex.: ovscdns.com).
     pub dominios_inseguros: Vec<String>,
+    /// Máximo de etapas para resolver um nome (cada apelido CNAME e cada pedaço do nome contam).
+    /// O padrão da biblioteca (24) não basta para cadeias longas como a do SharePoint
+    /// (5 apelidos em 3 zonas, nomes de até 11 partes): dava SERVFAIL "recursion depth exceeded".
+    pub limite_recursao: u8,
 }
 
 impl Default for RecursorSection {
@@ -126,6 +130,7 @@ impl Default for RecursorSection {
             ipv6: "auto".into(),
             qname_estrita: false,
             dominios_inseguros: vec![],
+            limite_recursao: 64,
         }
     }
 }
@@ -199,6 +204,7 @@ mod tests {
         assert!(!c.recursor.qname_estrita);
         assert_eq!(c.recursor.record_cache_size, 50_000);
         assert!(c.recursor.dominios_inseguros.is_empty());
+        assert_eq!(c.recursor.limite_recursao, 64);
         let t = super::Config::parse(include_str!("../deploy/config.tvbox.toml")).unwrap();
         assert_eq!(t.recursor.dominios_inseguros, vec!["ovscdns.com".to_string()]);
     }
