@@ -126,7 +126,13 @@ impl RecursorUpstream {
 fn criar_recursor(opts: &RecursorOptions, ipv6: bool) -> Result<HickoryRecursor, String> {
     let policy = if opts.dnssec_validate {
         // Âncora de confiança embutida (chave da raiz da IANA).
-        DnssecPolicy::ValidateWithStaticKey(DnssecConfig::default())
+        {
+            let mut dnssec = DnssecConfig::default();
+            // O padrão da biblioteca é 1.048.576 e não tem relação com o record_cache_size:
+            // era o que fazia a memória da TV box só subir.
+            dnssec.validation_cache_size = Some(opts.record_cache_size);
+            DnssecPolicy::ValidateWithStaticKey(dnssec)
+        }
     } else {
         DnssecPolicy::SecurityUnaware
     };
