@@ -83,32 +83,13 @@ liberar_stub() {
 }
 
 # ---------- modo producao: scripts da máquina que conferem o serviço "unbound" ----------
-# Teste de saúde do keepalived, coleta do painel etc. costumam fazer
-# "systemctl is-active -q unbound". Para eles aceitarem também o Revolution DNS,
-# sem ninguém mexer à mão, troca só as formas seguras
-#   systemctl is-active -q unbound || ...      e      if systemctl is-active -q unbound; then
-# por "unbound || revolution-dns". Guarda uma cópia (.antes-revolution-dns) e
-# não mexe em linha que já cita o revolution-dns. Com o Unbound de volta, continuam valendo.
-ajustar_scripts_unbound() {
-  for f in /usr/local/sbin/* /usr/local/bin/* /etc/keepalived/*; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    case "$f" in *.antes-revolution-dns|/usr/local/sbin/unbound-control|/usr/local/bin/revolution-dns*) continue ;; esac
-    head -c 2 "$f" 2>/dev/null | grep -q '#!' || continue
-    grep -q 'systemctl is-active -q unbound' "$f" || continue
-    novo=$(mktemp)
-    sed -e '/revolution-dns/b' \
-        -e 's/^\([[:space:]]*\)systemctl is-active -q unbound ||/\1{ systemctl is-active -q unbound || systemctl is-active -q revolution-dns; } ||/' \
-        -e 's/^\([[:space:]]*\)if systemctl is-active -q unbound; then/\1if systemctl is-active -q unbound || systemctl is-active -q revolution-dns; then/' \
-        "$f" > "$novo"
-    if cmp -s "$f" "$novo"; then rm -f "$novo"; continue; fi
-    if sh -n "$novo" 2>/dev/null; then
-      [ -e "$f.antes-revolution-dns" ] || cp -p "$f" "$f.antes-revolution-dns"
-      cat "$novo" > "$f"
-      echo "Ajustado para aceitar o Revolution DNS: $f (cópia em $f.antes-revolution-dns)"
-    fi
-    rm -f "$novo"
-  done
-}
+# Fica em ajustar-scripts.sh (instalado como revolution-dns-ajustar-scripts), porque o
+# revolution-dns-trocar também roda antes de cada troca.
+ajustar_scripts_unbound() { sh ./ajustar-scripts.sh; }
+
+# ---------- modo producao: memória ----------
+# MemTotal em MB.
+memoria_mb() { awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; }
 
 # ---------- modo producao: lê a configuração do Unbound desta máquina ----------
 UB_DIR=${REVDNS_UNBOUND_DIR:-/etc/unbound}
@@ -158,6 +139,8 @@ gerar_config_producao() {
   echo
   echo "[recursor]"
   echo "dnssec = $DNSSEC"
+  echo "# Caches internos (recursor e validação DNSSEC). Menos de 2 GB (TV box): 20.000."
+  if [ "$(memoria_mb)" -lt 2048 ]; then echo "record_cache_size = 20000"; else echo "record_cache_size = 50000"; fi
   echo "# IPv6 até os servidores lá fora: \"auto\" confere a cada 30 s e, se não sair, usa só IPv4."
   echo "ipv6 = \"auto\""
   echo "# Sem DNSSEC, como o domain-insecure do Unbound (os dele vêm junto)."
@@ -256,9 +239,17 @@ if [ "$MODO" = producao ]; then
     if id unbound >/dev/null 2>&1; then echo "User=unbound"; echo "Group=unbound"; fi
     DTDIR=$(sed -n 's/^socket = "\(.*\)"/\1/p' /etc/revolution-dns/config.toml | head -1)
     [ -n "$DTDIR" ] && echo "ReadWritePaths=-$(dirname "$DTDIR")"
+    # Acima da metade da memória o DNS reinicia sozinho, antes de faltar para a máquina
+    # (a TV box tem 1 GB). Com 40% o kernel já começa a apertar.
+    MEM=$(memoria_mb)
+    if [ -n "$MEM" ] && [ "$MEM" -gt 0 ]; then
+      echo "MemoryHigh=$((MEM * 40 / 100))M"
+      echo "MemoryMax=$((MEM * 50 / 100))M"
+    fi
   } > /etc/systemd/system/revolution-dns.service.d/producao.conf
   install -m 0755 ./trocar.sh /usr/local/bin/revolution-dns-trocar
   install -m 0755 ./voltar-unbound.sh /usr/local/bin/revolution-dns-voltar-unbound
+  install -m 0755 ./ajustar-scripts.sh /usr/local/bin/revolution-dns-ajustar-scripts
   if [ -x /usr/sbin/unbound-control ]; then
     install -d -m 0755 /usr/local/sbin
     install -m 0755 ./unbound-control-compat.sh /usr/local/sbin/unbound-control

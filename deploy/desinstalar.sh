@@ -7,7 +7,8 @@ RUN_RESOLV=${REVDNS_RUN_RESOLV:-/run/systemd/resolve/resolv.conf}
 [ "$(id -u)" -eq 0 ] || { echo "Rode como root."; exit 1; }
 systemctl disable --now revolution-dns 2>/dev/null || true
 rm -f /etc/systemd/system/revolution-dns.service /usr/local/bin/revolution-dns /usr/local/bin/revolution-dns-comparar /usr/local/bin/revolution-dns-desinstalar \
-      /usr/local/bin/revolution-dns-trocar /usr/local/bin/revolution-dns-voltar-unbound
+      /usr/local/bin/revolution-dns-trocar /usr/local/bin/revolution-dns-voltar-unbound \
+      /usr/local/bin/revolution-dns-ajustar-scripts
 rm -rf /etc/systemd/system/revolution-dns.service.d
 # Tira o atalho do unbound-control só se for o nosso.
 if grep -q 'Revolution DNS' /usr/local/sbin/unbound-control 2>/dev/null; then rm -f /usr/local/sbin/unbound-control; fi

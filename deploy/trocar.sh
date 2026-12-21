@@ -21,6 +21,10 @@ voltar() {
   exit 1
 }
 
+# Teste de saúde do keepalived e coleta do painel precisam aceitar o Revolution DNS;
+# senão, depois da troca, esta máquina fica em falha e não assume o IP compartilhado.
+if command -v revolution-dns-ajustar-scripts >/dev/null 2>&1; then revolution-dns-ajustar-scripts; fi
+
 echo "Parando o Unbound e ligando o Revolution DNS..."
 systemctl stop unbound
 if ! systemctl restart revolution-dns; then voltar; fi
