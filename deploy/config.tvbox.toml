@@ -27,7 +27,10 @@ negative_max_ttl = 300
 
 [recursor]
 dnssec = true
-record_cache_size = 65536
+record_cache_size = 50000
+ipv6 = "auto"
+# CDN da Tencent (Kwai/ap4r.com): domínio sem DNSSEC com servidor fora do padrão.
+dominios_inseguros = ["ovscdns.com"]
 
 [blocklist]
 file = "/etc/revolution-dns/bloqueados.txt"

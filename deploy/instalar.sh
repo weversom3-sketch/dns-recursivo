@@ -158,6 +158,13 @@ gerar_config_producao() {
   echo
   echo "[recursor]"
   echo "dnssec = $DNSSEC"
+  echo "# IPv6 até os servidores lá fora: \"auto\" confere a cada 30 s e, se não sair, usa só IPv4."
+  echo "ipv6 = \"auto\""
+  echo "# Sem DNSSEC, como o domain-insecure do Unbound (os dele vêm junto)."
+  echo "# ovscdns.com: CDN da Tencent (Kwai) com servidor fora do padrão."
+  echo "dominios_inseguros = ["
+  { echo "ovscdns.com"; sed 's/#.*//' $F | awk '$1=="domain-insecure:" {gsub(/"/,"",$2); sub(/\.$/,"",$2); print $2}'; } | awk '!v[$0]++' | while read -r d; do echo "  \"$d\","; done
+  echo "]"
   echo
   echo "[respostas]"
   echo "minimas = $(ub_sim minimal-responses)"

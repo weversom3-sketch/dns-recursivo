@@ -103,12 +103,30 @@ pub struct RecursorSection {
     pub roots: Vec<String>,
     /// Redes que o recursor nunca consulta (as privadas já são bloqueadas).
     pub deny_servers: Vec<String>,
+    /// Respostas guardadas dentro do recursor. Com DNSSEC são dois caches desse tamanho.
     pub record_cache_size: usize,
+    /// IPv6 para falar com os servidores lá fora: "auto" (confere sozinho), "sim" ou "nao".
+    pub ipv6: String,
+    /// true: desiste quando um pedaço do nome responde NXDOMAIN (RFC 8020 estrita).
+    /// false, o padrão, como o Unbound: tenta o nome completo (há servidores que erram nisso).
+    pub qname_estrita: bool,
+    /// Domínios tratados como sem DNSSEC, como o domain-insecure do Unbound. Para domínios
+    /// não assinados cujo servidor responde fora do padrão e a validação erra (ex.: ovscdns.com).
+    pub dominios_inseguros: Vec<String>,
 }
 
 impl Default for RecursorSection {
     fn default() -> Self {
-        Self { dnssec: true, case_randomization: false, roots: vec![], deny_servers: vec![], record_cache_size: 1_048_576 }
+        Self {
+            dnssec: true,
+            case_randomization: false,
+            roots: vec![],
+            deny_servers: vec![],
+            record_cache_size: 50_000,
+            ipv6: "auto".into(),
+            qname_estrita: false,
+            dominios_inseguros: vec![],
+        }
     }
 }
 
@@ -172,5 +190,16 @@ mod tests {
         let a = super::Config::parse(include_str!("../deploy/config.android.toml")).unwrap();
         assert_eq!(a.listen, vec!["0.0.0.0:5300".to_string()]);
         assert!(a.blocklist.file.is_none());
+    }
+
+    #[test]
+    fn recursor_padroes_e_opcoes_novas() {
+        let c = super::Config::parse("listen = [\"127.0.0.1:53\"]\n[acl]\nallow = [\"127.0.0.0/8\"]").unwrap();
+        assert_eq!(c.recursor.ipv6, "auto");
+        assert!(!c.recursor.qname_estrita);
+        assert_eq!(c.recursor.record_cache_size, 50_000);
+        assert!(c.recursor.dominios_inseguros.is_empty());
+        let t = super::Config::parse(include_str!("../deploy/config.tvbox.toml")).unwrap();
+        assert_eq!(t.recursor.dominios_inseguros, vec!["ovscdns.com".to_string()]);
     }
 }

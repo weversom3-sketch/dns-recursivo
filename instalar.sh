@@ -14,7 +14,7 @@
 set -eu
 
 MODO=${1:-servidor}
-VERSAO=0.3.3
+VERSAO=0.4.0
 REPO=${REVDNS_REPO:-weversom3-sketch/revolution-dns}
 # Nome antigo do repositório, usado se o novo ainda não existir.
 REPO_ANTIGO=weversom3-sketch/dns-recursivo
