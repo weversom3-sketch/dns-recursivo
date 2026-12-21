@@ -62,6 +62,8 @@ pub struct RecursorOptions {
     pub qname_estrita: bool,
     /// Domínios tratados como sem DNSSEC (domain-insecure do Unbound), em minúsculas.
     pub dominios_inseguros: Vec<Name>,
+    /// Máximo de etapas (recursion_limit e ns_recursion_limit da Hickory).
+    pub limite_recursao: u8,
 }
 
 type HickoryRecursor = Recursor<TokioRuntimeProvider>;
@@ -140,6 +142,8 @@ fn criar_recursor(opts: &RecursorOptions, ipv6: bool) -> Result<HickoryRecursor,
         case_randomization: opts.case_randomization,
         response_cache_size: opts.record_cache_size as u64,
         qname_minimization: if opts.qname_estrita { QNameMinimization::Strict } else { QNameMinimization::Relaxed },
+        recursion_limit: opts.limite_recursao,
+        ns_recursion_limit: opts.limite_recursao,
         ..HickoryOptions::default()
     };
     // Mantém a lista recomendada (redes privadas etc.) e acrescenta as do provedor.
@@ -346,6 +350,7 @@ mod tests {
             deny_servers: vec![],
             record_cache_size: 100,
             qname_estrita: false,
+            limite_recursao: 64,
             dominios_inseguros: lista.iter().map(|d| Name::from_ascii(d).unwrap().to_lowercase()).collect(),
         };
         RecursorUpstream::com_ipv6(opts, false).unwrap()

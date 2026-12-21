@@ -103,6 +103,7 @@ async fn run() -> Result<(), String> {
         deny_servers,
         record_cache_size: cfg.recursor.record_cache_size,
         qname_estrita: cfg.recursor.qname_estrita,
+        limite_recursao: cfg.recursor.limite_recursao,
         dominios_inseguros: cfg
             .recursor
             .dominios_inseguros
