@@ -15,7 +15,8 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Resultado de uma resolução, já no formato que o servidor devolve.
@@ -72,7 +73,17 @@ pub struct RecursorUpstream {
     opts: RecursorOptions,
     recursor: RwLock<Arc<HickoryRecursor>>,
     ipv6: AtomicBool,
+    /// Zonas que provamos sem DNSSEC (pai assinado prova que não há DS) → até quando vale.
+    inseguras: Mutex<HashMap<Name, Instant>>,
+    /// Nomes em que a prova não saiu (DNSSEC de verdade ou servidor fora do ar) → até quando não tentar de novo.
+    sem_prova: Mutex<HashMap<Name, Instant>>,
 }
+
+/// Quanto tempo vale a prova de zona sem DNSSEC, e a falta dela.
+const PROVA_VALE: Duration = Duration::from_secs(3600);
+const SEM_PROVA_VALE: Duration = Duration::from_secs(60);
+/// Teto das duas listas (limpa tudo ao passar: só custa refazer as provas).
+const MAX_PROVAS: usize = 5000;
 
 impl RecursorUpstream {
     pub fn new(opts: RecursorOptions) -> Result<Self, String> {
@@ -82,7 +93,13 @@ impl RecursorUpstream {
     /// Cria o recursor já sabendo se o IPv6 sai para a internet.
     pub fn com_ipv6(opts: RecursorOptions, ipv6: bool) -> Result<Self, String> {
         let recursor = Arc::new(criar_recursor(&opts, ipv6)?);
-        Ok(Self { opts, recursor: RwLock::new(recursor), ipv6: AtomicBool::new(ipv6) })
+        Ok(Self {
+            opts,
+            recursor: RwLock::new(recursor),
+            ipv6: AtomicBool::new(ipv6),
+            inseguras: Mutex::default(),
+            sem_prova: Mutex::default(),
+        })
     }
 
     pub fn is_validating(&self) -> bool {
@@ -106,6 +123,7 @@ impl RecursorUpstream {
     }
 
     /// Todos os registros marcados como inválidos estão em domínios declarados sem DNSSEC?
+    #[cfg_attr(not(test), allow(dead_code))]
     fn bogus_so_em_inseguros(&self, registros: &[Record]) -> bool {
         let lista = &self.opts.dominios_inseguros;
         !lista.is_empty()
@@ -113,6 +131,76 @@ impl RecursorUpstream {
                 .iter()
                 .filter(|r| r.proof == Proof::Bogus)
                 .all(|r| lista.iter().any(|d| d.zone_of(&r.name.to_lowercase())))
+    }
+
+    /// O nome está numa zona sem DNSSEC? Lista dominios_inseguros ou prova pela cadeia de DS.
+    async fn zona_insegura(&self, nome: &Name) -> bool {
+        let nome = nome.to_lowercase();
+        if self.opts.dominios_inseguros.iter().any(|d| d.zone_of(&nome)) {
+            return true;
+        }
+        let agora = Instant::now();
+        if self.inseguras.lock().unwrap().iter().any(|(z, ate)| *ate > agora && z.zone_of(&nome)) {
+            return true;
+        }
+        if self.sem_prova.lock().unwrap().get(&nome).is_some_and(|ate| *ate > agora) {
+            return false;
+        }
+        match self.provar_insegura(&nome).await {
+            Some(z) => {
+                tracing::debug!(name = %nome, zona = %z, "zona sem DNSSEC provada pela cadeia de DS");
+                let mut l = self.inseguras.lock().unwrap();
+                if l.len() >= MAX_PROVAS { l.clear(); }
+                l.insert(z, agora + PROVA_VALE);
+                true
+            }
+            None => {
+                let mut l = self.sem_prova.lock().unwrap();
+                if l.len() >= MAX_PROVAS { l.clear(); }
+                l.insert(nome, agora + SEM_PROVA_VALE);
+                false
+            }
+        }
+    }
+
+    /// A biblioteca marca como forjado (bogus) tudo de uma zona cujo começo ela não acha, por exemplo quando os
+    /// servidores da zona não respondem o NS do próprio nome (Tencent ovscdns.com, cortahewt.com). O Unbound decide
+    /// pela cadeia de DS: zona filha de um pai assinado que prova não haver DS é insegura. Fazemos o mesmo,
+    /// descendo do domínio logo abaixo do TLD até o nome: devolve a zona provada sem DNSSEC, se houver.
+    async fn provar_insegura(&self, nome: &Name) -> Option<Name> {
+        let n = nome.num_labels();
+        for k in 2..=n {
+            let z = nome.trim_to(k as usize);
+            match self.atual().resolve(Query::query(z.clone(), RecordType::DS), Instant::now(), true).await {
+                // DS assinado: a zona tem DNSSEC, a prova continua mais abaixo
+                Ok(m) if m.answers.iter().any(|r| r.record_type() == RecordType::DS && r.proof == Proof::Secure) => continue,
+                Ok(_) => return None,
+                Err(RecursorError::Negative(neg)) if neg.is_no_records_found() && !neg.is_nx_domain() => {
+                    let prova: Vec<Proof> = neg.authorities.iter().flat_map(|l| l.iter()).filter(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3)).map(|r| r.proof).collect();
+                    // o próprio pai já é inseguro: tudo abaixo também é
+                    if neg.authorities.iter().flat_map(|l| l.iter()).any(|r| r.proof == Proof::Insecure) {
+                        return Some(z);
+                    }
+                    if prova.is_empty() || prova.iter().any(|p| *p != Proof::Secure) {
+                        return None;
+                    }
+                    // pai assinado prova que não há DS; vale só se z começa uma zona (tem SOA próprio)
+                    if self.tem_soa(&z).await {
+                        return Some(z);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// O nome é o começo de uma zona (o SOA dele existe, mesmo que marcado como forjado)?
+    async fn tem_soa(&self, z: &Name) -> bool {
+        match self.atual().resolve(Query::query(z.clone(), RecordType::SOA), Instant::now(), true).await {
+            Ok(m) => m.answers.iter().any(|r| r.record_type() == RecordType::SOA && r.name.to_lowercase() == *z),
+            Err(_) => false,
+        }
     }
 
     fn atual(&self) -> Arc<HickoryRecursor> {
@@ -198,6 +286,31 @@ impl Upstream for RecursorUpstream {
     }
 }
 
+/// Negativa marcada como forjada numa zona sem DNSSEC: vale como negativa comum.
+/// NXDOMAIN só quando a resposta negativa é do próprio nome pedido; se veio de uma pergunta intermediária
+/// (a Tencent responde NXDOMAIN para sched.ovscdns.com, que tem nomes abaixo), é NODATA: o nome pode existir.
+fn negativa_insegura(query: &Query, e: RecursorError) -> Answer {
+    let RecursorError::Net(NetError::Dns(DnsError::Nsec { response, .. })) = e else {
+        return Answer::servfail();
+    };
+    let qname = query.name().to_lowercase();
+    let do_proprio = response.queries.first().is_some_and(|q| q.name().to_lowercase() == qname);
+    let rcode = if do_proprio && response.metadata.response_code == ResponseCode::NXDomain { ResponseCode::NXDomain } else { ResponseCode::NoError };
+    // o SOA da zona (de um nome acima do pedido), sem marca de forjado
+    let soa: Option<Record> = response
+        .authorities
+        .iter()
+        .find(|r| r.record_type() == RecordType::SOA && r.name.to_lowercase().zone_of(&qname))
+        .cloned()
+        .map(|mut r| { r.proof = Proof::Insecure; r });
+    let ttl = soa
+        .as_ref()
+        .and_then(|r| match &r.data { RData::SOA(s) => Some(r.ttl.min(s.minimum)), _ => None })
+        .unwrap_or(NEGATIVE_TTL_SEM_SOA);
+    tracing::debug!(name = %query.name(), ?rcode, "negativa em zona sem DNSSEC");
+    Answer { rcode, answers: vec![], authority: soa.into_iter().collect(), ttl: Duration::from_secs(ttl as u64) }
+}
+
 /// Quantos apelidos (CNAME) seguimos por conta própria, no máximo.
 const MAX_CNAME_PROPRIO: u8 = 8;
 
@@ -214,8 +327,23 @@ impl RecursorUpstream {
         profundidade: u8,
     ) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
         Box::pin(async move {
-            match self.atual().resolve(query.clone(), Instant::now(), dnssec_ok).await {
-                Ok(msg) if algum_bogus(&msg.answers) && !self.bogus_so_em_inseguros(&msg.answers) => {
+            let r = self.atual().resolve(query.clone(), Instant::now(), dnssec_ok).await;
+            // Registro "forjado" numa zona provadamente sem DNSSEC (lista ou cadeia de DS) vale como inseguro.
+            let inseguro = match &r {
+                Ok(msg) if algum_bogus(&msg.answers) => {
+                    let mut nomes: Vec<Name> = msg.answers.iter().filter(|r| r.proof == Proof::Bogus).map(|r| r.name.to_lowercase()).collect();
+                    nomes.dedup();
+                    let mut todos = true;
+                    for n in &nomes {
+                        if !self.zona_insegura(n).await { todos = false; break; }
+                    }
+                    todos
+                }
+                Err(e) if negativa_bogus(e) => self.zona_insegura(query.name()).await,
+                _ => false,
+            };
+            match r {
+                Ok(msg) if algum_bogus(&msg.answers) && !inseguro => {
                     // Como o Unbound: assinatura DNSSEC quebrada vira SERVFAIL, nunca resposta.
                     let invalidos: Vec<String> = msg
                         .answers
@@ -256,6 +384,7 @@ impl RecursorUpstream {
                     let authority = soa.map(|s| vec![s.into_record_of_rdata()]).unwrap_or_default();
                     Answer { rcode, answers: vec![], authority, ttl: Duration::from_secs(ttl as u64) }
                 }
+                Err(e) if inseguro => negativa_insegura(&query, e),
                 Err(e)
                     if negativa_bogus(&e)
                         && query.query_type() != RecordType::CNAME
