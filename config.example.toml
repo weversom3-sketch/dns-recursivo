@@ -32,7 +32,8 @@ deny_servers = []          # redes que nunca devem ser consultadas
 record_cache_size = 50000   # respostas no cache interno do recursor (com DNSSEC são dois desse tamanho)
 ipv6 = "auto"              # "auto": confere a cada 30 s se o IPv6 sai e, se não, usa só IPv4; "sim" ou "nao" fixam
 qname_estrita = false      # true: desiste quando um pedaço do nome diz NXDOMAIN (alguns servidores erram nisso)
-dominios_inseguros = []    # como o domain-insecure do Unbound: domínios sem DNSSEC cuja validação erra (ex.: "ovscdns.com")
+# Como o domain-insecure do Unbound: domínios sem DNSSEC cuja validação erra. CDN da Tencent (Kwai, ap4r.com, yximgs.com):
+dominios_inseguros = ["ovscdns.com", "ovscdns.net", "dnsv1.com", "dnsv1.com.cn", "apdcdn.com", "myqcloud.com"]
 limite_recursao = 64        # etapas para resolver um nome (apelidos + pedaços do nome); 24, o da biblioteca, falhava no SharePoint
 
 [blocklist]
