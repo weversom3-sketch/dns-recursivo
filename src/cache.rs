@@ -159,6 +159,12 @@ impl Cache {
         let max = if negative { self.cfg.negative_max_ttl } else { self.cfg.max_ttl };
         let ttl = answer.ttl.clamp(self.cfg.min_ttl, max.max(self.cfg.min_ttl));
         if ttl.is_zero() {
+            // TTL 0 (o Sicoob publica tudo assim): não vale como resposta guardada, mas com serve-expired fica
+            // como vencida, para entregar se a consulta nova falhar ou demorar (o Unbound faz o mesmo).
+            if self.cfg.serve_expired && !negative {
+                let entry = Entry { answer: answer.clone(), stored_at: now, expires_at: now, ttl, prefetch_pedido: false };
+                self.inner.lock().unwrap().put(Self::key(q, dnssec_ok), entry);
+            }
             return;
         }
         let mut stored = answer.clone();
@@ -236,6 +242,18 @@ mod tests {
         let t0 = Instant::now();
         c.insert_at(&q("site.com."), false, &a_answer("site.com.", 60), t0);
         assert!(c.consultar_at(&q("site.com."), false, t0 + Duration::from_secs(61)).is_none());
+    }
+
+    #[test]
+    fn ttl_zero_so_fica_como_vencida_com_serve_expired() {
+        let t0 = Instant::now();
+        let c = Cache::new(CacheConfig { serve_expired: true, ..Default::default() });
+        c.insert_at(&q("sicoob.test."), false, &a_answer("sicoob.test.", 0), t0);
+        assert!(c.get_at(&q("sicoob.test."), false, t0).is_none());
+        assert!(matches!(c.consultar_at(&q("sicoob.test."), false, t0), Some(Achado::Vencido(_))));
+        let sem = Cache::new(CacheConfig::default());
+        sem.insert_at(&q("sicoob.test."), false, &a_answer("sicoob.test.", 0), t0);
+        assert!(sem.consultar_at(&q("sicoob.test."), false, t0).is_none());
     }
 
     #[test]

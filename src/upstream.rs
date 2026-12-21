@@ -234,6 +234,7 @@ fn criar_recursor(opts: &RecursorOptions, ipv6: bool) -> Result<HickoryRecursor,
         ns_recursion_limit: opts.limite_recursao,
         ..HickoryOptions::default()
     };
+    options.cache_policy = politica_de_cache();
     // Mantém a lista recomendada (redes privadas etc.) e acrescenta as do provedor.
     options.deny_server.extend(opts.deny_servers.iter().copied());
     let raizes: Vec<IpAddr> = if ipv6 {
@@ -246,6 +247,14 @@ fn criar_recursor(opts: &RecursorOptions, ipv6: bool) -> Result<HickoryRecursor,
     };
     Recursor::new(&raizes, policy, None, options, TokioRuntimeProvider::new())
         .map_err(|e| format!("erro ao criar o recursor: {e}"))
+}
+
+/// Cache interno do recursor: a delegação (NS e a resposta "não há NS aqui" da minimização do nome) fica no
+/// mínimo 60 s. Zonas com TTL 0 em tudo (sicoob.com.br: NS, SOA e respostas) faziam a cada pedido o caminho
+/// inteiro, com várias perguntas de NS em sequência; uma perdida e a resposta passava de 10 s (SERVFAIL).
+/// As respostas em si continuam com o TTL do dono (0 = pergunta de novo, uma só ao servidor da zona).
+pub fn politica_de_cache() -> hickory_resolver::TtlConfig {
+    toml::from_str("[default]\n[NS]\npositive_min_ttl = 60\nnegative_min_ttl = 60\n").expect("política de cache fixa")
 }
 
 /// Confere se o IPv6 sai para a internet: pergunta ". NS" às raízes IPv6.
@@ -511,6 +520,15 @@ mod tests {
         assert!(u.ipv6_em_uso());
         u.usar_ipv6(false).unwrap();
         assert!(!u.ipv6_em_uso());
+    }
+
+    #[test]
+    fn delegacao_fica_no_minimo_60_s_e_respostas_nao() {
+        let p = politica_de_cache();
+        assert_eq!(*p.positive_response_ttl_bounds(RecordType::NS).start(), Duration::from_secs(60));
+        assert_eq!(*p.negative_response_ttl_bounds(RecordType::NS).start(), Duration::from_secs(60));
+        assert_eq!(*p.positive_response_ttl_bounds(RecordType::A).start(), Duration::ZERO);
+        assert_eq!(*p.negative_response_ttl_bounds(RecordType::AAAA).start(), Duration::ZERO);
     }
 
     #[test]
