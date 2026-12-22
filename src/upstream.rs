@@ -176,7 +176,10 @@ impl RecursorUpstream {
             match self.atual().resolve(Query::query(z.clone(), RecordType::DS), Instant::now(), true).await {
                 // DS assinado: a zona tem DNSSEC, a prova continua mais abaixo
                 Ok(m) if m.answers.iter().any(|r| r.record_type() == RecordType::DS && r.proof == Proof::Secure) => continue,
-                Ok(_) => return Ok(None),
+                Ok(m) => {
+                    tracing::debug!(zona = %z, provas = ?m.answers.iter().map(|r| r.proof).collect::<Vec<_>>(), "sem prova: DS sem validação");
+                    return Ok(None);
+                }
                 Err(RecursorError::Negative(neg)) if neg.is_no_records_found() && !neg.is_nx_domain() => {
                     let prova: Vec<Proof> = neg.authorities.iter().flat_map(|l| l.iter()).filter(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3)).map(|r| r.proof).collect();
                     // o próprio pai já é inseguro: tudo abaixo também é
@@ -184,6 +187,7 @@ impl RecursorUpstream {
                         return Ok(Some(z));
                     }
                     if prova.is_empty() || prova.iter().any(|p| *p != Proof::Secure) {
+                        tracing::debug!(zona = %z, ?prova, "sem prova: a negativa do DS veio sem NSEC/NSEC3 validado");
                         return Ok(None);
                     }
                     // pai assinado prova que não há DS; vale só se z começa uma zona: o pai prova que a delegou, ou ela tem SOA próprio
@@ -191,10 +195,14 @@ impl RecursorUpstream {
                         return Ok(Some(z));
                     }
                 }
-                Err(e) if e.is_nx_domain() || negativa_bogus(&e) => return Ok(None),
+                Err(e) if e.is_nx_domain() || negativa_bogus(&e) => {
+                    tracing::debug!(zona = %z, erro = %e, "sem prova: DS inexistente ou forjado");
+                    return Ok(None);
+                }
                 Err(_) => return Err(SemResposta),
             }
         }
+        tracing::debug!(%nome, "sem prova: nenhuma delegação sem DS até o nome");
         Ok(None)
     }
 
