@@ -20,7 +20,7 @@ use futures_util::lock::{Mutex as AsyncMutex, MutexGuard};
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt, once};
 use futures_util::{
     Future, FutureExt,
-    future::{BoxFuture, Shared},
+    future::{BoxFuture, Either, Shared, select},
 };
 use parking_lot::Mutex;
 #[cfg(feature = "serde")]
@@ -266,6 +266,9 @@ impl<P: ConnectionProvider> DnsHandle for NameServerPool<P> {
     }
 }
 
+/// REVOLUTION: how long to wait for the servers already asked before asking another one as well.
+const SLOW_SERVER: Duration = Duration::from_millis(700);
+
 struct PoolState<P: ConnectionProvider> {
     servers: Vec<Arc<NameServer<P>>>,
     cx: Arc<PoolContext>,
@@ -364,12 +367,10 @@ impl<P: ConnectionProvider> PoolState<P> {
 
             // Track all servers in the parallel batch so we can penalize any
             // that are still in-flight when a winner is found.
-            let in_flight = par_servers.iter().cloned().collect::<SmallVec<[_; 2]>>();
+            let mut in_flight = par_servers.iter().cloned().collect::<SmallVec<[_; 2]>>();
 
             let batch_start = Instant::now();
-            let mut requests = par_servers
-                .into_iter()
-                .map(|server| {
+            let launch = |server: Arc<NameServer<P>>, policy: ConnectionPolicy| {
                     let mut request = request.clone();
 
                     // Set the retry interval to 1.2 times the current decayed SRTT
@@ -380,14 +381,41 @@ impl<P: ConnectionProvider> PoolState<P> {
 
                     let future = server.clone().send(request, policy, &self.cx);
                     async { (server, future.await) }
-                })
+            };
+            let mut requests = par_servers
+                .into_iter()
+                .map(|server| launch(server, policy))
                 .collect::<FuturesUnordered<_>>();
 
             // Servers that have already completed (successfully or with an
             // error) — used to avoid double-penalizing them.
             let mut completed = SmallVec::<[IpAddr; 2]>::new();
 
-            while let Some((server, result)) = requests.next().await {
+            // REVOLUTION: a server that takes too long gets company: the next one is asked as well, and
+            // the first answer wins. Waiting on a single silent server used up the whole deadline.
+            loop {
+                let next = if servers.iter().any(|server| policy.allows_server(server)) {
+                    let slow = <<P as ConnectionProvider>::RuntimeProvider as RuntimeProvider>::Timer::delay_for(SLOW_SERVER);
+                    match select(requests.next(), slow).await {
+                        Either::Left((next, _)) => next,
+                        Either::Right(_) => {
+                            while let Some(server) = servers.pop_front() {
+                                if policy.allows_server(&server) {
+                                    debug!(ip = ?server.ip(), "slow answer, asking another server too");
+                                    in_flight.push(server.clone());
+                                    requests.push(launch(server, policy));
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    requests.next().await
+                };
+                let Some((server, result)) = next else {
+                    break;
+                };
                 completed.push(server.ip());
                 let e = match result {
                     Ok(response) if response.truncation && policy.disable_udp => {

@@ -148,14 +148,15 @@ impl RecursorUpstream {
             return false;
         }
         match self.provar_insegura(&nome).await {
-            Some(z) => {
+            Err(SemResposta) => false,   // tempo esgotado ou servidor com erro: não prova nada, a próxima pergunta tenta de novo
+            Ok(Some(z)) => {
                 tracing::debug!(name = %nome, zona = %z, "zona sem DNSSEC provada pela cadeia de DS");
                 let mut l = self.inseguras.lock().unwrap();
                 if l.len() >= MAX_PROVAS { l.clear(); }
                 l.insert(z, agora + PROVA_VALE);
                 true
             }
-            None => {
+            Ok(None) => {
                 let mut l = self.sem_prova.lock().unwrap();
                 if l.len() >= MAX_PROVAS { l.clear(); }
                 l.insert(nome, agora + SEM_PROVA_VALE);
@@ -168,39 +169,41 @@ impl RecursorUpstream {
     /// servidores da zona não respondem o NS do próprio nome (Tencent ovscdns.com, cortahewt.com). O Unbound decide
     /// pela cadeia de DS: zona filha de um pai assinado que prova não haver DS é insegura. Fazemos o mesmo,
     /// descendo do domínio logo abaixo do TLD até o nome: devolve a zona provada sem DNSSEC, se houver.
-    async fn provar_insegura(&self, nome: &Name) -> Option<Name> {
+    async fn provar_insegura(&self, nome: &Name) -> Result<Option<Name>, SemResposta> {
         let n = nome.num_labels();
         for k in 2..=n {
             let z = nome.trim_to(k as usize);
             match self.atual().resolve(Query::query(z.clone(), RecordType::DS), Instant::now(), true).await {
                 // DS assinado: a zona tem DNSSEC, a prova continua mais abaixo
                 Ok(m) if m.answers.iter().any(|r| r.record_type() == RecordType::DS && r.proof == Proof::Secure) => continue,
-                Ok(_) => return None,
+                Ok(_) => return Ok(None),
                 Err(RecursorError::Negative(neg)) if neg.is_no_records_found() && !neg.is_nx_domain() => {
                     let prova: Vec<Proof> = neg.authorities.iter().flat_map(|l| l.iter()).filter(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3)).map(|r| r.proof).collect();
                     // o próprio pai já é inseguro: tudo abaixo também é
                     if neg.authorities.iter().flat_map(|l| l.iter()).any(|r| r.proof == Proof::Insecure) {
-                        return Some(z);
+                        return Ok(Some(z));
                     }
                     if prova.is_empty() || prova.iter().any(|p| *p != Proof::Secure) {
-                        return None;
+                        return Ok(None);
                     }
                     // pai assinado prova que não há DS; vale só se z começa uma zona: o pai prova que a delegou, ou ela tem SOA próprio
-                    if delegacao_sem_ds(&z, neg.authorities.iter().flat_map(|l| l.iter())) || self.tem_soa(&z).await {
-                        return Some(z);
+                    if delegacao_sem_ds(&z, neg.authorities.iter().flat_map(|l| l.iter())) || self.tem_soa(&z).await? {
+                        return Ok(Some(z));
                     }
                 }
-                Err(_) => return None,
+                Err(e) if e.is_nx_domain() || negativa_bogus(&e) => return Ok(None),
+                Err(_) => return Err(SemResposta),
             }
         }
-        None
+        Ok(None)
     }
 
     /// O nome é o começo de uma zona (o SOA dele existe, mesmo que marcado como forjado)?
-    async fn tem_soa(&self, z: &Name) -> bool {
+    async fn tem_soa(&self, z: &Name) -> Result<bool, SemResposta> {
         match self.atual().resolve(Query::query(z.clone(), RecordType::SOA), Instant::now(), true).await {
-            Ok(m) => m.answers.iter().any(|r| r.record_type() == RecordType::SOA && r.name.to_lowercase() == *z),
-            Err(_) => false,
+            Ok(m) => Ok(m.answers.iter().any(|r| r.record_type() == RecordType::SOA && r.name.to_lowercase() == *z)),
+            Err(e) if e.is_no_records_found() || e.is_nx_domain() || negativa_bogus(&e) => Ok(false),
+            Err(_) => Err(SemResposta),
         }
     }
 
@@ -346,6 +349,9 @@ fn negativa_insegura(query: &Query, e: RecursorError) -> Answer {
     tracing::debug!(name = %query.name(), ?rcode, "negativa em zona sem DNSSEC");
     Answer { rcode, answers: vec![], authority: soa.into_iter().collect(), ttl: Duration::from_secs(ttl as u64) }
 }
+
+/// A prova parou no meio porque alguém não respondeu: não dá para dizer nem que sim nem que não.
+struct SemResposta;
 
 /// Quantos apelidos (CNAME) seguimos por conta própria, no máximo.
 const MAX_CNAME_PROPRIO: u8 = 8;

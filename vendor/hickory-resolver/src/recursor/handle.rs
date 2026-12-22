@@ -8,7 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{Either, select},
+    stream::FuturesUnordered,
+};
 use lru_cache::LruCache;
 use parking_lot::Mutex;
 use tracing::{debug, trace, warn};
@@ -27,7 +31,10 @@ use crate::{
     connection_provider::{ConnectionProvider, TlsConfig},
     name_server::NameServer,
     name_server_pool::{NameServerPool, NameServerTransportState, PoolContext},
-    net::{DnsError, DnsHandle, NetError, NoRecords},
+    net::{
+        DnsError, DnsHandle, NetError, NoRecords,
+        runtime::{RuntimeProvider, Time},
+    },
     proto::{
         access_control::{AccessControlSet, AccessControlSetBuilder},
         op::{DnsRequestOptions, Message, Query},
@@ -902,85 +909,117 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
         config: &mut Vec<NameServerConfig>,
         limits: &RequestLimits,
     ) -> Result<(u32, u8), RecursorError> {
-        let mut pool_queries = vec![];
-
+        // REVOLUTION: resolve the name servers concurrently, and go on as soon as a couple of them have
+        // addresses. One after the other, a zone with five servers far away (samsungosp.com) took 8 s
+        // on a cold cache, longer than clients wait. Each branch has its own resolution stack, so two
+        // branches crossing the same zone are not mistaken for a loop; the query budget is shared.
+        let mut branches = FuturesUnordered::new();
         for ns in nameservers {
             let record_name = ns.0.clone();
+            let parent_pool = nameserver_pool.clone();
+            let limits = limits.fork();
+            branches.push(async move {
+                // For child nameservers of zone, we can reuse the pool that was passed in as
+                // nameserver_pool, but for a non-child nameservers we need to get an appropriate pool.
+                // To avoid incrementing the depth counter for each nameserver, we'll use the passed in
+                // depth as a fixed base for the nameserver lookups
+                let pool = if !is_subzone(zone, &record_name) {
+                    match Box::pin(self.ns_pool_for_name(
+                        record_name.clone(),
+                        request_time,
+                        depth,
+                        &limits,
+                    ))
+                    .await
+                    {
+                        Ok((_, pool)) => pool.with_zone(zone.clone()),
+                        // The NS hostname could not be resolved. This doesn't mean the
+                        // original queried domain doesn't exist, only that this nameserver
+                        // is unreachable. Skip it and try others. If they all fail, the
+                        // empty pool will result in SERVFAIL.
+                        Err(error) => {
+                            debug!(?record_name, ?error, "nameserver hostname lookup failure");
+                            return Ok(vec![]);
+                        }
+                    }
+                } else {
+                    parent_pool
+                };
 
-            // For child nameservers of zone, we can reuse the pool that was passed in as
-            // nameserver_pool, but for a non-child nameservers we need to get an appropriate pool.
-            // To avoid incrementing the depth counter for each nameserver, we'll use the passed in
-            // depth as a fixed base for the nameserver lookups
-            let nameserver_pool = if !is_subzone(zone, &record_name) {
-                match Box::pin(self.ns_pool_for_name(
-                    record_name.clone(),
-                    request_time,
-                    depth,
-                    limits,
-                ))
-                .await
-                {
-                    Ok((_, pool)) => pool.with_zone(zone.clone()),
-                    // The NS hostname could not be resolved. This doesn't mean the
-                    // original queried domain doesn't exist, only that this nameserver
-                    // is unreachable. Skip it and try others. If they all fail, the
-                    // empty pool will result in SERVFAIL.
-                    Err(error) => {
-                        debug!(?record_name, ?error, "nameserver hostname lookup failure");
-                        continue;
+                let mut lookups = FuturesUnordered::new();
+                for rec_type in [RecordType::A, RecordType::AAAA] {
+                    let query = Query::query(record_name.clone(), rec_type);
+                    limits.try_charge_query(&query)?;
+                    lookups.push(
+                        pool.lookup(query, self.request_options)
+                            .into_future()
+                            .map(|(first, _rest)| first),
+                    );
+                }
+
+                let mut found = vec![];
+                while let Some(next) = lookups.next().await {
+                    match next {
+                        Some(Ok(response)) => {
+                            debug!("append_ips_from_lookup: A or AAAA response: {response:?}");
+                            for answer in response.into_message().answers {
+                                let Some(ip) = answer.data.ip_addr() else {
+                                    continue;
+                                };
+                                if self.name_server_filter.denied(ip) {
+                                    debug!(%ip, "append_ips_from_lookup: ignoring address due to do_not_query");
+                                    continue;
+                                }
+                                found.push((ip, answer.ttl));
+                            }
+                        }
+                        Some(Err(e)) => {
+                            warn!("append_ips_from_lookup: resolution failed failed: {e}");
+                        }
+                        None => {
+                            warn!("no response to lookup");
+                        }
                     }
                 }
-            } else {
-                nameserver_pool.clone()
-            };
-
-            pool_queries.push((nameserver_pool, record_name));
+                Ok::<_, RecursorError>(found)
+            });
         }
 
-        let mut futures = FuturesUnordered::new();
-
-        for (pool, query_name) in pool_queries.iter() {
-            for rec_type in [RecordType::A, RecordType::AAAA] {
-                let query = Query::query(query_name.clone(), rec_type);
-                limits.try_charge_query(&query)?;
-                futures.push(Box::pin(
-                    pool.lookup(query, self.request_options)
-                        .into_future()
-                        .map(|(first, _rest)| first),
+        let mut ttl = u32::MAX;
+        let mut resolved = 0;
+        let mut failure = None;
+        let mut grace = None;
+        loop {
+            let next = match &mut grace {
+                None => branches.next().await,
+                Some(grace) => match select(branches.next(), grace).await {
+                    Either::Left((next, _)) => next,
+                    Either::Right(_) => break,
+                },
+            };
+            match next {
+                Some(Ok(found)) => {
+                    resolved += usize::from(!found.is_empty());
+                    for (ip, record_ttl) in found {
+                        ttl = ttl.min(record_ttl);
+                        config.push(name_server_config(
+                            ip,
+                            &self.pool_context.opportunistic_encryption,
+                        ));
+                    }
+                }
+                Some(Err(error)) => failure = Some(error),
+                None => break,
+            }
+            if resolved >= ENOUGH_NAME_SERVERS && grace.is_none() {
+                grace = Some(<P::RuntimeProvider as RuntimeProvider>::Timer::delay_for(
+                    NAME_SERVER_GRACE,
                 ));
             }
         }
 
-        let mut ttl = u32::MAX;
-
-        while let Some(next) = futures.next().await {
-            match next {
-                Some(Ok(response)) => {
-                    debug!("append_ips_from_lookup: A or AAAA response: {response:?}");
-                    config.extend(response.into_message()
-                        .answers
-                        .into_iter()
-                        .filter_map(|answer| {
-                            let ip = answer.data.ip_addr()?;
-
-                            if self.name_server_filter.denied(ip) {
-                                debug!(%ip, "append_ips_from_lookup: ignoring address due to do_not_query");
-                                None
-                            } else {
-                                if answer.ttl < ttl {
-                                    ttl = answer.ttl;
-                                }
-                                Some(ip)
-                            }
-                        }).map(|ip| name_server_config(ip, &self.pool_context.opportunistic_encryption)));
-                }
-                Some(Err(e)) => {
-                    warn!("append_ips_from_lookup: resolution failed failed: {e}");
-                }
-                None => {
-                    warn!("no response to lookup");
-                }
-            }
+        if let (0, Some(error)) = (resolved, failure) {
+            return Err(error);
         }
 
         Ok((ttl, depth))
@@ -988,8 +1027,8 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
 }
 
 pub(crate) struct RequestLimits {
-    req_query_count: AtomicU8,
-    cname_limit: AtomicU8,
+    req_query_count: Arc<AtomicU8>,
+    cname_limit: Arc<AtomicU8>,
     in_flight_zones: Mutex<HashSet<Name>>,
     in_flight_cnames: Mutex<HashSet<Name>>,
 }
@@ -997,10 +1036,21 @@ pub(crate) struct RequestLimits {
 impl RequestLimits {
     pub(crate) fn new() -> Self {
         Self {
-            req_query_count: AtomicU8::new(0),
-            cname_limit: AtomicU8::new(0),
+            req_query_count: Arc::new(AtomicU8::new(0)),
+            cname_limit: Arc::new(AtomicU8::new(0)),
             in_flight_zones: Mutex::new(HashSet::new()),
             in_flight_cnames: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// REVOLUTION: limits for a branch that runs alongside others of the same request: same budgets,
+    /// but a resolution stack of its own, starting from the current one.
+    fn fork(&self) -> Self {
+        Self {
+            req_query_count: self.req_query_count.clone(),
+            cname_limit: self.cname_limit.clone(),
+            in_flight_zones: Mutex::new(self.in_flight_zones.lock().clone()),
+            in_flight_cnames: Mutex::new(self.in_flight_cnames.lock().clone()),
         }
     }
 
@@ -1188,6 +1238,10 @@ const MAX_CNAME_LOOKUPS: u8 = 64;
 
 /// Maximum number of glueless NS targets to chase per delegation point.
 const MAX_GLUELESS_FOLLOW: usize = 5;
+
+/// REVOLUTION: with addresses for this many name servers, wait only a little for the others.
+const ENOUGH_NAME_SERVERS: usize = 2;
+const NAME_SERVER_GRACE: Duration = Duration::from_millis(100);
 
 /// Maximum number of upstream queries the recursor will issue for a single client query.
 const MAX_QUERIES_PER_REQUEST: u8 = 200;
