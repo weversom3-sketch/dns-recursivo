@@ -21,6 +21,13 @@ async fn main() {
             println!("{n} {t}: {}", match x { Ok(m) => format!("ok, {} resposta(s)", m.answers.len()), Err(e) => format!("{e}") });
         }
     }
+    // duas zonas que dependem uma da outra: cada uma com um servidor dentro dela e outro na vizinha
+    for (n, t) in [("globalcdn.co.", RecordType::NS), ("globalcdn.media.", RecordType::NS), ("example.org.", RecordType::A), ("nic.br.", RecordType::A), ("globalcdn.co.", RecordType::SOA), ("example.org.", RecordType::AAAA), ("nic.br.", RecordType::AAAA), ("globalcdn.media.", RecordType::SOA)] {
+        let x = r.resolve(Query::query(Name::from_str(n).unwrap(), t), Instant::now(), false).await;
+        let ok = match &x { Ok(_) => true, Err(e) => e.is_no_records_found() || e.is_nx_domain() };
+        falhas += !ok as u32;
+        println!("{n} {t}: {}", match x { Ok(m) => format!("ok, {} resposta(s)", m.answers.len()), Err(e) => format!("{e}") });
+    }
     println!("{}", if falhas == 0 { "tudo certo".into() } else { format!("{falhas} falha(s)") });
     std::process::exit((falhas > 0) as i32);
 }

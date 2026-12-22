@@ -624,9 +624,10 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
 
             // Query for nameserver records via the pool for the parent zone.
             // REVOLUTION: the cached NS response may be the child zone's own answer, which carries no
-            // addresses. When every name server lives inside the zone and none of their addresses is
-            // cached, that response is a dead end: asking the parent for the address only yields a
-            // referral. Treat it as a miss, so the parent is asked for the NS set (with glue) again.
+            // addresses. When no name server address is known and some name server lives inside the
+            // zone, that response can be a dead end: asking the parent for the address only yields a
+            // referral, and the servers outside may depend on this very zone. Treat it as a miss, so
+            // the parent is asked for the NS set (with glue) again.
             let cached = self
                 .response_cache
                 .get(&query, request_time)
@@ -819,25 +820,25 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
         Ok((depth, nameserver_pool))
     }
 
-    /// REVOLUTION: whether `response` has NS records for `zone` that are all inside `zone`, with no
-    /// usable address for any of them, neither in the response nor in the response cache.
+    /// REVOLUTION: whether `response` has NS records for `zone`, at least one of them inside `zone`,
+    /// and no usable address for any of them, neither in the response nor in the response cache.
     fn lacks_in_zone_glue(&self, zone: &Name, response: &Message, now: Instant) -> bool {
-        let mut names = response
+        let names: Vec<&Name> = response
             .all_sections()
             .filter(|record| record.name == *zone)
             .filter_map(|record| match &record.data {
                 RData::NS(ns) => Some(&ns.0),
                 _ => None,
             })
-            .peekable();
-        if names.peek().is_none() {
+            .collect();
+        if !names.iter().any(|name| is_subzone(zone, name)) {
             return false;
         }
 
         let mut glue = HashMap::new();
         self.add_glue_to_map(&mut glue, response.all_sections());
-        names.all(|name| {
-            if !is_subzone(zone, name) || glue.contains_key(name) {
+        names.into_iter().all(|name| {
+            if glue.contains_key(name) {
                 return false;
             }
             [RecordType::A, RecordType::AAAA].into_iter().all(|rtype| {
