@@ -549,6 +549,19 @@ mod tests {
         assert!(!u.ipv6_em_uso());
     }
 
+    /// vendor/hickory-proto: a ordem dos registros assinados é a dos nomes já em minúsculas (RFC 4034 6.3). lacnic.net mistura maiúsculas.
+    #[test]
+    fn assinatura_nao_depende_de_maiusculas_no_conteudo() {
+        use hickory_proto::dnssec::{Algorithm, TBS, rdata::sig::SigInput};
+        use hickory_proto::rr::{DNSClass, SerialNumber, rdata::NS};
+        let zona = Name::from_ascii("lacnic.net.").unwrap();
+        let conjunto = |l: &[&str]| l.iter().map(|x| Record::from_rdata(zona.clone(), 7200, RData::NS(NS(Name::from_ascii(x).unwrap())))).collect::<Vec<_>>();
+        let e = SigInput { type_covered: RecordType::NS, algorithm: Algorithm::ECDSAP256SHA256, num_labels: 2, original_ttl: 7200, sig_expiration: SerialNumber::new(2), sig_inception: SerialNumber::new(1), key_tag: 51375, signer_name: zona.clone() };
+        let tbs = |l: Vec<Record>| TBS::from_input(&zona, DNSClass::IN, &e, l.iter()).unwrap().as_ref().to_vec();
+        let certo = tbs(conjunto(&["ns.lacnic.net.", "ns2.lacnic.net.", "ns4.apnic.net.", "a.lactld.org."]));
+        assert_eq!(certo, tbs(conjunto(&["ns4.apnic.net.", "NS2.LACNIC.NET.", "a.lactld.org.", "NS.lacnic.net."])));
+        assert_ne!(certo, tbs(conjunto(&["ns.lacnic.net.", "ns2.lacnic.net.", "ns4.apnic.net."])));
+    }
     #[test]
     fn delegacao_sem_ds_so_com_a_prova_do_pai() {
         use hickory_proto::dnssec::{Nsec3HashAlgorithm::SHA1, rdata::{NSEC, NSEC3}};

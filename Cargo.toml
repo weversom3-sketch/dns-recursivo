@@ -25,6 +25,7 @@ if-addrs = "0.16.0"
 [target.'cfg(target_pointer_width = "64")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
-# hickory-resolver 0.26.4 com duas correções nossas (procure por REVOLUTION em vendor/hickory-resolver/src).
+# hickory 0.26.4 com correções nossas (procure por REVOLUTION em vendor/*/src).
 [patch.crates-io]
 hickory-resolver = { path = "vendor/hickory-resolver" }
+hickory-proto = { path = "vendor/hickory-proto" }
