@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::{DnsError, NetError};
 use hickory_proto::dnssec::Proof;
+use hickory_proto::dnssec::rdata::DNSSECRData;
 use hickory_proto::op::{Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::recursor::{
@@ -184,8 +185,8 @@ impl RecursorUpstream {
                     if prova.is_empty() || prova.iter().any(|p| *p != Proof::Secure) {
                         return None;
                     }
-                    // pai assinado prova que não há DS; vale só se z começa uma zona (tem SOA próprio)
-                    if self.tem_soa(&z).await {
+                    // pai assinado prova que não há DS; vale só se z começa uma zona: o pai prova que a delegou, ou ela tem SOA próprio
+                    if delegacao_sem_ds(&z, neg.authorities.iter().flat_map(|l| l.iter())) || self.tem_soa(&z).await {
                         return Some(z);
                     }
                 }
@@ -293,6 +294,32 @@ impl Upstream for RecursorUpstream {
     async fn resolve(&self, query: Query, dnssec_ok: bool) -> Answer {
         self.resolver_uma(query, dnssec_ok, 0).await
     }
+}
+
+/// Os NSEC/NSEC3 validados do pai provam que z é (ou pode ser, com opt-out) uma delegação sem DS? É o que o Unbound olha (RFC 5155
+/// 8.9 e RFC 6840 4.4); não depende de a zona ter SOA próprio (os servidores que recolhem domínios de vírus respondem com o SOA da raiz).
+/// Registro do próprio z sem NS = z não é delegação (pode ter zonas assinadas abaixo): não vale.
+fn delegacao_sem_ds<'a>(z: &Name, autoridade: impl Iterator<Item = &'a Record>) -> bool {
+    let tipos = |t: &hickory_proto::rr::RecordTypeSet| t.contains(RecordType::NS) && !t.contains(RecordType::SOA) && !t.contains(RecordType::DS);
+    let z = z.to_lowercase();
+    let mut coberto = false;
+    for r in autoridade.filter(|r| r.proof == Proof::Secure) {
+        match &r.data {
+            RData::DNSSEC(DNSSECRData::NSEC(n)) if r.name.to_lowercase() == z => return tipos(n.type_set()),
+            RData::DNSSEC(DNSSECRData::NSEC3(n)) => {
+                // só o NSEC3 da zona logo acima fala desta delegação
+                if r.name.base_name().to_lowercase() != z.base_name() { continue; }
+                let (Ok(h), Some(dono), Some(prox)) = (n.hash_algorithm().hash(n.salt(), &z, n.iterations()), r.name.iter().next(), n.next_hashed_owner_name_base32()) else { continue };
+                let h = data_encoding::BASE32_DNSSEC.encode(h.as_ref()).into_bytes();
+                let (dono, prox) = (dono.to_ascii_lowercase(), prox.as_bytes().to_ascii_lowercase());
+                if h == dono { return tipos(n.type_set()); }
+                let entre = if dono < prox { dono < h && h < prox } else { h > dono || h < prox };   // o último dá a volta
+                coberto |= entre && n.opt_out();
+            }
+            _ => {}
+        }
+    }
+    coberto
 }
 
 /// Negativa marcada como forjada numa zona sem DNSSEC: vale como negativa comum.
@@ -522,6 +549,34 @@ mod tests {
         assert!(!u.ipv6_em_uso());
     }
 
+    #[test]
+    fn delegacao_sem_ds_so_com_a_prova_do_pai() {
+        use hickory_proto::dnssec::{Nsec3HashAlgorithm::SHA1, rdata::{NSEC, NSEC3}};
+        let z = Name::from_ascii("exemplo.com.").unwrap();
+        let h = SHA1.hash(&[], &z, 0).unwrap().as_ref().to_vec();
+        let perto = |d: i16| { let mut x = h.clone(); let u = x.len() - 1; let v = i32::from(u16::from_be_bytes([x[u - 1], x[u]])) + i32::from(d); x[u - 1..].copy_from_slice(&(v.clamp(0, 65535) as u16).to_be_bytes()); x };
+        let n3 = |dono: &[u8], prox: Vec<u8>, optout: bool, tipos: &[RecordType], pai: &str, proof: Proof| {
+            let nome = Name::from_ascii(format!("{}.{pai}", data_encoding::BASE32_DNSSEC.encode(dono))).unwrap();
+            let mut r = Record::from_rdata(nome, 900, RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(SHA1, optout, 0, vec![], prox, tipos.iter().copied()))));
+            r.proof = proof;
+            r
+        };
+        let ok = |l: Vec<Record>| delegacao_sem_ds(&z, l.iter());
+        use RecordType::{A, DS, NS, SOA};
+        assert!(ok(vec![n3(&h, perto(9), true, &[NS], "com.", Proof::Secure)]), "o próprio nome, delegado sem DS");
+        assert!(ok(vec![n3(&perto(-9), perto(9), true, &[NS, DS], "com.", Proof::Secure)]), "coberto com opt-out");
+        assert!(!ok(vec![n3(&perto(-9), perto(9), false, &[NS], "com.", Proof::Secure)]), "coberto sem opt-out: o nome não existe");
+        assert!(!ok(vec![n3(&h, perto(9), true, &[A], "com.", Proof::Secure)]), "existe e não é delegação");
+        assert!(!ok(vec![n3(&h, perto(9), true, &[], "com.", Proof::Secure), n3(&perto(-9), perto(9), true, &[NS], "com.", Proof::Secure)]), "nome vazio com zonas abaixo");
+        assert!(!ok(vec![n3(&h, perto(9), true, &[NS, SOA], "com.", Proof::Secure)]) && !ok(vec![n3(&h, perto(9), true, &[NS, DS], "com.", Proof::Secure)]));
+        assert!(!ok(vec![n3(&h, perto(9), true, &[NS], "com.", Proof::Bogus)]), "sem validar não vale");
+        assert!(!ok(vec![n3(&h, perto(9), true, &[NS], "org.", Proof::Secure)]) && !ok(vec![n3(&perto(9), perto(90), true, &[NS], "com.", Proof::Secure)]), "de outra zona, ou de outro intervalo");
+        assert!(ok(vec![n3(&perto(-9), vec![0; 20], true, &[NS], "com.", Proof::Secure)]), "o último intervalo dá a volta");
+        let mut n = Record::from_rdata(z.clone(), 900, RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(Name::from_ascii("f.com.").unwrap(), [NS]))));
+        assert!(!ok(vec![n.clone()]));
+        n.proof = Proof::Secure;
+        assert!(ok(vec![n]));
+    }
     #[test]
     fn delegacao_fica_no_minimo_60_s_e_respostas_nao() {
         let p = politica_de_cache();

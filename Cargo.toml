@@ -8,6 +8,7 @@ edition = "2021"
 # Na 0.26 o recursor passou a ficar dentro do hickory-resolver (feature "recursor").
 hickory-proto = { version = "0.26.4", features = ["dnssec-ring"] }
 hickory-net = "0.26.4"
+data-encoding = "2"
 hickory-resolver = { version = "0.26.4", features = ["recursor", "dnssec-ring", "serde"] }
 tokio = { version = "1", features = ["full"] }
 ipnet = "2"

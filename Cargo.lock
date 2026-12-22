@@ -882,6 +882,7 @@ name = "revolution-dns"
 version = "0.4.5"
 dependencies = [
  "async-trait",
+ "data-encoding",
  "hickory-net",
  "hickory-proto",
  "hickory-resolver",
