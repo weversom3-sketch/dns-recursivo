@@ -27,6 +27,14 @@ impl Acl {
         Ok(Self::new(allow))
     }
 
+    pub fn len(&self) -> usize {
+        self.allow.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty()
+    }
+
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
         // IPv4 mapeado em IPv6 (::ffff:a.b.c.d) é tratado como IPv4.
         let ip = match ip {

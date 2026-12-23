@@ -7,7 +7,7 @@ use revolution_dns::acl::Acl;
 use revolution_dns::blocklist::Blocklist;
 use revolution_dns::cache::{Cache, CacheConfig};
 use revolution_dns::metrics::Metrics;
-use revolution_dns::server::{serve_tcp, serve_udp, Limits, Resolver};
+use revolution_dns::server::{serve_tcp, serve_udp, Limits, Regras, Resolver, Transport};
 use revolution_dns::upstream::{Answer, Upstream};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA, TXT};
@@ -226,4 +226,20 @@ async fn lixo_e_ignorado() {
     let r = udp(a.addr, &consulta("ok.exemplo.com.", RecordType::A, false)).await;
     assert_eq!(r.metadata.response_code, ResponseCode::NoError);
     assert!(a.metrics.to_json().contains("\"malformed\":1"));
+}
+
+#[tokio::test]
+async fn trocar_regras_vale_na_hora_e_mantem_o_cache() {
+    let falso = Arc::new(Falso { chamadas: AtomicUsize::new(0), atraso: Duration::ZERO });
+    let r = Arc::new(Resolver::new(Acl::parse(&["127.0.0.1".into()]).unwrap(), Blocklist::default(), Cache::new(CacheConfig::default()), falso.clone(), Arc::new(Metrics::default()), Limits::default()));
+    let ip = "127.0.0.1".parse().unwrap();
+    let perguntar = |n: &'static str| { let r = r.clone(); async move { Message::from_vec(&r.handle(ip, &consulta(n, RecordType::A, false), Transport::Udp).await.unwrap()).unwrap().metadata.response_code } };
+    assert_eq!(perguntar("www.exemplo.com.").await, ResponseCode::NoError);
+    r.trocar_regras(Regras { acl: Acl::parse(&["127.0.0.1".into()]).unwrap(), blocklist: Blocklist::new(["exemplo.com"]) });
+    assert_eq!(perguntar("www.exemplo.com.").await, ResponseCode::NXDomain, "bloqueia mesmo o que já estava no cache");
+    r.trocar_regras(Regras { acl: Acl::parse(&["127.0.0.1".into()]).unwrap(), blocklist: Blocklist::default() });
+    assert_eq!(perguntar("www.exemplo.com.").await, ResponseCode::NoError);
+    assert_eq!(falso.chamadas.load(Ordering::SeqCst), 1, "o cache continua");
+    r.trocar_regras(Regras { acl: Acl::parse(&["10.0.0.0/8".into()]).unwrap(), blocklist: Blocklist::default() });
+    assert_eq!(perguntar("www.exemplo.com.").await, ResponseCode::Refused);
 }

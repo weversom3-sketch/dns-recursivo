@@ -8,6 +8,8 @@ Type=simple
 User=revdns
 Group=revdns
 ExecStart=/usr/local/bin/revolution-dns /etc/revolution-dns/config.toml
+# Relê redes e bloqueios sem reiniciar (a partir da 0.6.0)
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=info,hickory_recursor=warn,hickory_proto=warn

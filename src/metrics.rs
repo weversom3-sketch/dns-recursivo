@@ -35,6 +35,10 @@ pub struct Metrics {
     pub queries_udp: AtomicU64,
     pub queries_tcp: AtomicU64,
     pub refused_acl: AtomicU64,
+    /// Redes liberadas e domínios bloqueados em uso, e quantas vezes foram relidos sem reiniciar (SIGHUP).
+    pub redes: AtomicU64,
+    pub bloqueados: AtomicU64,
+    pub recargas: AtomicU64,
     pub blocked: AtomicU64,
     pub malformed: AtomicU64,
     pub cache_hits: AtomicU64,
@@ -71,6 +75,9 @@ impl Default for Metrics {
             queries_udp: Default::default(),
             queries_tcp: Default::default(),
             refused_acl: Default::default(),
+            redes: Default::default(),
+            bloqueados: Default::default(),
+            recargas: Default::default(),
             blocked: Default::default(),
             malformed: Default::default(),
             cache_hits: Default::default(),
@@ -142,6 +149,9 @@ impl Metrics {
             format!("num.answer.rcode.REFUSED={}", g(&self.rcode_refused)),
             format!("num.answer.rcode.nodata={}", g(&self.nodata)),
             format!("unwanted.queries={}", g(&self.refused_acl)),
+            format!("config.redes={}", g(&self.redes)),
+            format!("config.bloqueados={}", g(&self.bloqueados)),
+            format!("config.recargas={}", g(&self.recargas)),
             format!("msg.cache.count={}", g(&self.cache_entries)),
         ]);
         let mut out = l.join("\n");
