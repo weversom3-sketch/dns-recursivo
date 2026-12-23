@@ -19,6 +19,9 @@ struct Servidor { ms: Option<f32>, falhas: u32, parado_ate: Option<Instant>, sem
 pub struct Rede { servidores: Mutex<LruCache<IpAddr, Servidor>>, pub porta: u16, pub embaralhar: bool }
 
 const EDNS_BYTES: u16 = 1232;
+/// Na segunda tentativa a pergunta vai um pouco diferente: há servidor que guarda resposta velha para um formato exato de pergunta
+/// (pns.dtag.de devolvia assinatura vencida para 1232 bytes, e a certa para qualquer outro tamanho).
+const EDNS_BYTES_2: u16 = 1400;
 const MS_DESCONHECIDO: f32 = 120.0;
 
 impl Rede {
@@ -39,12 +42,12 @@ impl Rede {
     /// Quanto esperar deste servidor antes de perguntar também a outro.
     pub fn paciencia(&self, ip: IpAddr) -> Duration { Duration::from_millis((self.ver(ip).ms.unwrap_or(MS_DESCONHECIDO) * 2.5).clamp(150.0, 700.0) as u64) }
 
-    pub async fn perguntar(&self, ip: IpAddr, nome: &Name, tipo: RecordType, prazo: Duration) -> Result<Message, Falha> {
+    pub async fn perguntar(&self, ip: IpAddr, nome: &Name, tipo: RecordType, outra: bool, prazo: Duration) -> Result<Message, Falha> {
         let t0 = Instant::now();
         let edns = !self.ver(ip).sem_edns;
-        let mut r = self.uma(ip, nome, tipo, edns, prazo).await;
+        let mut r = self.uma(ip, nome, tipo, edns.then_some(if outra { EDNS_BYTES_2 } else { EDNS_BYTES }), prazo).await;
         if edns && matches!(&r, Ok(m) if matches!(m.metadata.response_code, ResponseCode::FormErr | ResponseCode::NotImp | ResponseCode::BADVERS)) {
-            if let Ok(m) = self.uma(ip, nome, tipo, false, prazo).await {
+            if let Ok(m) = self.uma(ip, nome, tipo, None, prazo).await {
                 if m.metadata.response_code == ResponseCode::NoError || m.metadata.response_code == ResponseCode::NXDomain { self.mudar(ip, |s| s.sem_edns = true); }
                 r = Ok(m);
             }
@@ -61,14 +64,15 @@ impl Rede {
     /// Respondeu, mas não serve para esta zona (recusou, não conhece): da próxima vez, depois dos outros.
     pub fn nao_serviu(&self, ip: IpAddr) { self.mudar(ip, |s| s.ms = Some((s.ms.unwrap_or(MS_DESCONHECIDO) * 1.3).min(3000.0))) }
 
-    async fn uma(&self, ip: IpAddr, nome: &Name, tipo: RecordType, edns: bool, prazo: Duration) -> Result<Message, Falha> {
+    async fn uma(&self, ip: IpAddr, nome: &Name, tipo: RecordType, edns: Option<u16>, prazo: Duration) -> Result<Message, Falha> {
         let mut q = Message::query();
         q.metadata.id = rand::random();
         q.metadata.recursion_desired = false;
+        q.metadata.checking_disabled = true;   // quem confere somos nós (o Unbound também manda assim)
         let mut n = nome.clone();
         if self.embaralhar { n.randomize_label_case(); }
         q.add_query(Query::query(n.clone(), tipo));
-        if edns { let mut e = Edns::new(); e.set_max_payload(EDNS_BYTES); e.set_version(0); e.set_dnssec_ok(true); q.set_edns(e); }
+        if let Some(t) = edns { let mut e = Edns::new(); e.set_max_payload(t); e.set_version(0); e.set_dnssec_ok(true); q.set_edns(e); }
         let bytes = q.to_vec().map_err(|_| Falha::Invalida)?;
         let destino = SocketAddr::new(ip, self.porta);
         let confere = |b: &[u8]| -> Option<Message> {

@@ -4,8 +4,8 @@ use hickory_proto::dnssec::{PublicKey, Verifier};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, RecordTypeSet};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// Folga de relógio, como a do Unbound.
-const FOLGA_S: u32 = 3600;
+/// Folga de relógio, como a do Unbound: 10% da validade da assinatura, entre 1 hora e 1 dia.
+fn folga(de: u32, ate: u32) -> u32 { (ate.wrapping_sub(de) / 10).clamp(3600, 86_400) }
 /// NSEC3 com mais voltas que isto vale como sem assinatura (RFC 9276; o mesmo limite do Unbound).
 pub const MAX_VOLTAS: u16 = 150;
 /// Contas de assinatura por pedido: um domínio malicioso não pode ocupar o processador (KeyTrap).
@@ -25,15 +25,28 @@ pub fn conferir(regs: &[Record], sigs: &[Record], zona: &Name, chaves: &[DNSKEY]
     for s in sigs.iter().filter_map(assinatura) {
         let i = s.input();
         if i.type_covered != tipo || i.signer_name != *zona || !zona.zone_of(dono) || i.num_labels > dono.num_labels() { continue; }
-        if !antes_ou_igual(i.sig_inception.get(), agora.wrapping_add(FOLGA_S)) || !antes_ou_igual(agora, i.sig_expiration.get().wrapping_add(FOLGA_S)) { continue; }
+        let (de, ate) = (i.sig_inception.get(), i.sig_expiration.get()); let f = folga(de, ate);
+        if !antes_ou_igual(de, agora.wrapping_add(f)) || !antes_ou_igual(agora, ate.wrapping_add(f)) { tracing::trace!(%dono, %tipo, de, ate, agora, "assinatura fora da validade"); continue; }
         for k in chaves.iter().filter(|k| k.zone_key() && !k.revoke() && k.public_key().algorithm() == i.algorithm && k.calculate_key_tag().ok() == Some(i.key_tag)).take(4) {
             if contas.fetch_add(1, Relaxed) >= MAX_CONTAS { return None; }
-            if k.verify_rrsig(dono, DNSClass::IN, s, regs.iter()).is_ok() {
-                return Some(Conferida { partes: i.num_labels, ttl: i.original_ttl.min(i.sig_expiration.get().wrapping_add(FOLGA_S).wrapping_sub(agora)) });
+            match k.verify_rrsig(dono, DNSClass::IN, s, regs.iter()) {
+                // na folga (já vencida) vale pouco tempo
+                Ok(()) => return Some(Conferida { partes: i.num_labels, ttl: i.original_ttl.min(if antes_ou_igual(agora, ate) { ate.wrapping_sub(agora).max(60) } else { 300 }) }),
+                Err(e) => tracing::trace!(%dono, %tipo, tag = i.key_tag, %e, "assinatura não confere"),
             }
         }
     }
     None
+}
+
+/// As assinaturas são de uma chave RSA com menos de 1024 bits? A biblioteca não confere essas, e com razão: dá para quebrar.
+/// Zona que só assina assim (cbn.net.id, 512 bits) vale como sem assinatura, em vez de sair do ar.
+pub fn chave_curta<'a>(mut sigs: impl Iterator<Item = &'a Record>, chaves: &[DNSKEY]) -> bool {
+    use hickory_proto::dnssec::Algorithm::*;
+    sigs.any(|r| assinatura(r).is_some_and(|s| chaves.iter().any(|k| {
+        let p = k.public_key();
+        matches!(p.algorithm(), RSASHA1NSEC3SHA1 | RSASHA256 | RSASHA512) && p.public_bytes().len() < 128 && k.calculate_key_tag().ok() == Some(s.input().key_tag)
+    })))
 }
 
 /// Registros NSEC/NSEC3 já conferidos de uma zona.
@@ -96,6 +109,12 @@ impl<'a> Provas<'a> {
         None
     }
 
+    /// O nome tem um NSEC/NSEC3 próprio, que não lista o tipo.
+    fn sem_tipo_no_nome(t: &RecordTypeSet, tipo: RecordType) -> Negativa {
+        // é uma delegação sem DS: o que está dentro dela não tem assinatura (servidor do pai respondendo pela filha, www.shoppersdrugmart.ca)
+        if tipo != RecordType::DS && t.contains(RecordType::NS) && !t.contains(RecordType::SOA) && !t.contains(RecordType::DS) { return Negativa::SemAssinatura; }
+        if Self::sem_tipo(t, tipo) { Negativa::Provada } else { Negativa::Falta }
+    }
     fn sem_tipo(t: &RecordTypeSet, tipo: RecordType) -> bool {
         if t.contains(tipo) || t.contains(RecordType::CNAME) { return false; }
         let delegacao = t.contains(RecordType::NS) && !t.contains(RecordType::SOA);
@@ -104,13 +123,13 @@ impl<'a> Provas<'a> {
     }
     /// O nome existe, mas não tem o tipo.
     pub fn sem_dado(&self, n: &Name, tipo: RecordType) -> Negativa {
-        if let Some(t) = self.n_igual(n) { return if Self::sem_tipo(t, tipo) || (n.is_root() && tipo == RecordType::DS) { Negativa::Provada } else { Negativa::Falta }; }
+        if let Some(t) = self.n_igual(n) { return if n.is_root() && tipo == RecordType::DS { Negativa::Provada } else { Self::sem_tipo_no_nome(t, tipo) }; }
         if let Some(c) = self.n_cobre(n) {
             if n.zone_of(c.1) { return Negativa::Provada; }   // só há nomes abaixo dele
             let coringa = Self::n_acima(n, c).into_wildcard_seguro();
             return if self.n_igual(&coringa).is_some_and(|t| Self::sem_tipo(t, tipo)) { Negativa::Provada } else { Negativa::Falta };
         }
-        if let Some(x) = self.h_igual(n) { return if Self::sem_tipo(x.type_set(), tipo) { Negativa::Provada } else { Negativa::Falta }; }
+        if let Some(x) = self.h_igual(n) { return Self::sem_tipo_no_nome(x.type_set(), tipo); }
         if let Some((a, c)) = self.h_acima(n) {
             if self.h_igual(&a.into_wildcard_seguro()).is_some_and(|x| Self::sem_tipo(x.type_set(), tipo)) { return Negativa::Provada; }
             if c.opt_out() { return Negativa::SemAssinatura; }
@@ -174,7 +193,9 @@ mod testes {
         assert_eq!(p.sem_dado(&n("b.ex."), T::AAAA), Negativa::Provada);
         assert_eq!(p.sem_dado(&n("b.ex."), T::A), Negativa::Falta);
         assert_eq!(p.sem_dado(&n("s.ex."), T::DS), Negativa::Provada);
-        assert_eq!(p.sem_dado(&n("s.ex."), T::A), Negativa::Falta);   // delegação: o pai não fala dos dados da filha
+        assert_eq!(p.sem_dado(&n("s.ex."), T::A), Negativa::SemAssinatura);   // delegação sem DS: a filha não tem assinatura
+        let com_ds = [nsec("s.ex.", "t.ex.", &[T::NS, T::DS])];
+        assert_eq!(Provas::novas(&z, &com_ds).sem_dado(&n("s.ex."), T::A), Negativa::Falta);   // com DS, só ela pode dizer
         assert_eq!(p.sem_dado(&n("m.ex."), T::A), Negativa::Provada);   // só existe x.m.ex
         assert_eq!(p.nao_existe(&n("m.ex.")), Negativa::Falta);
         assert_eq!(p.nao_existe(&n("a.s.ex.")), Negativa::Falta);   // debaixo da delegação
@@ -198,6 +219,8 @@ mod testes {
         let igual = [nsec3("ex.", "y.ex.", false, false, &[T::NS])];
         assert_eq!(Provas::novas(&z, &igual).corte(&n("y.ex.")), Corte::Inseguro);
     }
+    #[test]
+    fn folga_como_a_do_unbound() { assert_eq!((folga(0, 1000), folga(0, 864_000), folga(0, 9_000_000)), (3600, 86_400, 86_400)); assert_eq!(folga(0, 100_000), 10_000); }
     #[test]
     fn datas_dao_a_volta() { assert!(antes_ou_igual(1, 2) && !antes_ou_igual(2, 1) && antes_ou_igual(u32::MAX - 5, 5) && !antes_ou_igual(5, u32::MAX - 5)); }
 }
