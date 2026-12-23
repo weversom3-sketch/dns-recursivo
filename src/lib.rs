@@ -9,3 +9,4 @@ pub mod dnstap;
 pub mod metrics;
 pub mod server;
 pub mod upstream;
+pub mod motor;

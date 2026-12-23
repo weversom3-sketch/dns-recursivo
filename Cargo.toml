@@ -20,6 +20,8 @@ async-trait = "0.1"
 lru = "0.19.2"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16.0"
+futures-util = "0.3"
+rand = "0.10"
 
 # Alocador mais rápido; em ARM 32 bits fica o padrão (não compila estático lá).
 [target.'cfg(target_pointer_width = "64")'.dependencies]

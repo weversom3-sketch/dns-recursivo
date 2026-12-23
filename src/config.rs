@@ -95,6 +95,8 @@ impl Default for CacheSection {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecursorSection {
+    /// Quem resolve: "hickory" (a biblioteca) ou "proprio" (src/motor, em teste).
+    pub motor: String,
     /// Valida DNSSEC (respostas forjadas viram SERVFAIL).
     pub dnssec: bool,
     /// Varia maiúsculas/minúsculas nas consultas de saída (0x20), dificulta envenenamento.
@@ -122,6 +124,7 @@ pub struct RecursorSection {
 impl Default for RecursorSection {
     fn default() -> Self {
         Self {
+            motor: "hickory".into(),
             dnssec: true,
             case_randomization: false,
             roots: vec![],

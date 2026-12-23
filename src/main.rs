@@ -11,7 +11,8 @@ use revolution_dns::metrics::{self, Metrics};
 use revolution_dns::dnstap::Dnstap;
 use revolution_dns::server::{self, Limits, OpcoesResposta, Resolver};
 use hickory_proto::rr::Name;
-use revolution_dns::upstream::{ipv6_sai, RecursorOptions, RecursorUpstream, ROOT_HINTS};
+use revolution_dns::motor::{self, Motor};
+use revolution_dns::upstream::{ipv6_sai, RecursorOptions, RecursorUpstream, Upstream, ROOT_HINTS};
 use std::net::{IpAddr, SocketAddr};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -123,12 +124,32 @@ async fn run() -> Result<(), String> {
         _ => ipv6_sai(&raizes_v6, PRAZO_IPV6).await,
     };
     tracing::info!(ipv6 = ipv6_inicial, modo = %cfg.recursor.ipv6, "IPv6 para os servidores lá fora");
-    let upstream = Arc::new(RecursorUpstream::com_ipv6(opcoes, ipv6_inicial)?);
-    let validating = upstream.is_validating();
-    if ipv6_auto {
-        let u = upstream.clone();
-        tokio::spawn(vigiar_ipv6(u, raizes_v6));
-    }
+    let validating = opcoes.dnssec_validate;
+    let upstream: Arc<dyn Upstream> = match cfg.recursor.motor.as_str() {
+        "hickory" => {
+            let u = Arc::new(RecursorUpstream::com_ipv6(opcoes, ipv6_inicial)?);
+            if ipv6_auto { tokio::spawn(vigiar_ipv6(u.clone(), raizes_v6)); }
+            u
+        }
+        "proprio" => {
+            let u = Arc::new(Motor::novo(motor::Opcoes { dnssec: opcoes.dnssec_validate, embaralhar: opcoes.case_randomization, proibidas: opcoes.deny_servers, inseguros: opcoes.dominios_inseguros, cache: opcoes.record_cache_size, ..motor::Opcoes::novas(opcoes.roots) }, ipv6_inicial));
+            tracing::warn!("motor próprio, em teste");
+            if ipv6_auto {
+                let u = u.clone();
+                tokio::spawn(async move {
+                    let mut anterior = u.ipv6_em_uso();
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        let agora = ipv6_sai(&raizes_v6, PRAZO_IPV6).await;
+                        if agora == anterior && agora != u.ipv6_em_uso() { tracing::warn!(ipv6 = agora, "mudou a saída IPv6"); u.usar_ipv6(agora); }
+                        anterior = agora;
+                    }
+                });
+            }
+            u
+        }
+        outro => return Err(format!("[recursor] motor = \"{outro}\": use \"hickory\" ou \"proprio\"")),
+    };
 
     let cache = Cache::new(CacheConfig {
         max_entries: cfg.cache.max_entries,

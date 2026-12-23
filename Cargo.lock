@@ -881,6 +881,7 @@ version = "0.4.5"
 dependencies = [
  "async-trait",
  "data-encoding",
+ "futures-util",
  "hickory-net",
  "hickory-proto",
  "hickory-resolver",
@@ -888,6 +889,7 @@ dependencies = [
  "ipnet",
  "lru",
  "mimalloc",
+ "rand",
  "serde",
  "socket2 0.5.10",
  "tokio",
