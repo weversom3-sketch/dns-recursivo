@@ -14,8 +14,8 @@ Há um pacote para cada processador. Para saber qual usar, rode `uname -m`:
 A TV box vira um DNS de teste na rede local, na porta 53. Assim dá para apontar
 o DNS de um celular ou PC para ela e navegar normalmente.
 ```sh
-tar xzf revolution-dns-0.5.0-linux-arm64.tar.gz
-cd revolution-dns-0.3.3
+tar xzf revolution-dns-0.6.0-linux-arm64.tar.gz
+cd revolution-dns-0.6.0
 sh instalar.sh tvbox
 systemctl start revolution-dns
 dig @127.0.0.1 registro.br
@@ -32,9 +32,9 @@ Funciona como teste rápido, mas sem root o Android não abre a porta 53, então
 o DNS fica na 5300 e o teste é feito com o `dig` de um PC na mesma rede.
 No PC, com a depuração USB/rede ligada na TV box:
 ```sh
-tar xzf revolution-dns-0.5.0-linux-arm64.tar.gz
+tar xzf revolution-dns-0.6.0-linux-arm64.tar.gz
 adb connect IP_DA_TVBOX
-adb push revolution-dns-0.3.3/revolution-dns revolution-dns-0.3.3/config.android.toml /data/local/tmp/
+adb push revolution-dns-0.6.0/revolution-dns revolution-dns-0.6.0/config.android.toml /data/local/tmp/
 adb shell chmod 755 /data/local/tmp/revolution-dns
 adb shell /data/local/tmp/revolution-dns /data/local/tmp/config.android.toml
 ```
@@ -71,8 +71,8 @@ Assim dá para comparar os dois com tráfego real antes de qualquer troca.
 
 ## Passo a passo (como root)
 ```sh
-tar xzf revolution-dns-0.3.3-linux-x86_64.tar.gz
-cd revolution-dns-0.3.3
+tar xzf revolution-dns-0.6.0-linux-x86_64.tar.gz
+cd revolution-dns-0.6.0
 sh instalar.sh servidor
 nano /etc/revolution-dns/config.toml     # coloque as faixas dos clientes em [acl] allow
 systemctl start revolution-dns

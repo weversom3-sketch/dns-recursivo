@@ -12,6 +12,8 @@ ExecStart=/usr/local/bin/revolution-dns /etc/revolution-dns/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
+# Morte por SIGHUP conta como saída limpa para o systemd: sem isto, on-failure não religaria
+RestartForceExitStatus=SIGHUP
 Environment=RUST_LOG=info,hickory_recursor=warn,hickory_proto=warn
 # Permite usar a porta 53 mais tarde sem rodar como root
 AmbientCapabilities=CAP_NET_BIND_SERVICE

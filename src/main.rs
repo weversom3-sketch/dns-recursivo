@@ -75,6 +75,9 @@ async fn run() -> Result<(), String> {
         return print_stats(addr).await;
     }
     let path = args.get(1).cloned().unwrap_or_else(|| "config.toml".into());
+    // Antes de tudo: sem isto, um SIGHUP durante a partida (até 2 s conferindo o IPv6) encerraria o programa.
+    // O que chegar agora fica guardado e vira uma releitura assim que o DNS estiver montado.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).map_err(|e| e.to_string())?;
     let cfg = Config::from_file(&path)?;
 
     let Regras { acl, blocklist } = ler_regras(&cfg)?;
@@ -180,7 +183,6 @@ async fn run() -> Result<(), String> {
     contar_regras(&resolver);
     // SIGHUP (systemctl reload): relê as redes e os bloqueios sem reiniciar nem perder o cache.
     // Com erro no arquivo, continua com as regras que já valiam.
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).map_err(|e| e.to_string())?;
     let (r, arq) = (resolver.clone(), path.clone());
     tokio::spawn(async move {
         while hup.recv().await.is_some() {

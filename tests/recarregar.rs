@@ -75,3 +75,26 @@ fn sighup_troca_redes_e_bloqueios_sem_reiniciar() {
     assert_eq!((estatistica(st, "config.recargas"), estatistica(st, "config.bloqueados")), ("1".into(), "2".into()));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn sighup_durante_a_partida_vira_releitura() {
+    let d = std::env::temp_dir().join(format!("revdns-partida-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, lista, dns, st) = (d.join("config.toml"), d.join("bloqueados.txt"), porta_livre(), porta_livre());
+    // lista grande: a partida demora o bastante para o sinal chegar no meio dela
+    std::fs::write(&lista, (0..60_000).map(|i| format!("site{i}.exemplo.com\n")).collect::<String>()).unwrap();
+    std::fs::write(&cfg, format!("listen = [\"127.0.0.1:{dns}\"]\nstats_listen = \"127.0.0.1:{st}\"\n[acl]\nallow = [\"127.0.0.0/8\"]\n[recursor]\nipv6 = \"auto\"\n[blocklist]\nfile = \"{}\"\n", lista.display())).unwrap();
+    let mut p = Programa(Command::new(env!("CARGO_BIN_EXE_revolution-dns")).arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(estatistica(st, "config.redes"), "", "o sinal tem de chegar antes de o DNS estar no ar");
+    assert!(Command::new("kill").args(["-HUP", &p.0.id().to_string()]).status().unwrap().success());
+    for _ in 0..150 {
+        assert!(p.0.try_wait().unwrap().is_none(), "o SIGHUP encerrou o programa");
+        if estatistica(st, "config.recargas") == "1" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!((estatistica(st, "config.recargas"), estatistica(st, "config.bloqueados")), ("1".into(), "60000".into()));
+    let _ = std::fs::remove_dir_all(&d);
+}
