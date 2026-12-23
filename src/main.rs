@@ -134,6 +134,8 @@ async fn run() -> Result<(), String> {
         "proprio" => {
             let u = Arc::new(Motor::novo(motor::Opcoes { dnssec: opcoes.dnssec_validate, embaralhar: opcoes.case_randomization, proibidas: opcoes.deny_servers, inseguros: opcoes.dominios_inseguros, cache: opcoes.record_cache_size, ..motor::Opcoes::novas(opcoes.roots) }, ipv6_inicial));
             tracing::warn!("motor próprio, em teste");
+            let f = u.clone();
+            tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_secs(30)).await; let n = f.faxina(); let [crus, zonas, estados] = f.guardados(); tracing::debug!(n, crus, zonas, estados, "faxina do motor"); } });
             if ipv6_auto {
                 let u = u.clone();
                 tokio::spawn(async move {
@@ -193,6 +195,9 @@ async fn run() -> Result<(), String> {
             .com_respostas(respostas)
             .com_dnstap(dnstap),
     );
+
+    let r = resolver.clone();
+    tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_secs(30)).await; r.cache.faxina(std::time::Instant::now()); } });
 
     let mut tasks = Vec::new();
     for addr in &cfg.listen {

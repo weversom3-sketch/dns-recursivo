@@ -4,6 +4,7 @@
 pub mod acl;
 pub mod blocklist;
 pub mod cache;
+pub mod compacto;
 pub mod config;
 pub mod dnstap;
 pub mod metrics;

@@ -7,6 +7,7 @@
 //! - Sem assinatura só é aceito onde a cadeia de DS prova que não há; a prova não depende do que a zona filha responde.
 mod prova;
 mod rede;
+use crate::compacto::{chave, Chave, Compacto};
 use crate::upstream::{Answer, Upstream};
 use async_trait::async_trait;
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -68,6 +69,42 @@ enum Dado {
 #[derive(Debug, Clone)]
 struct Cru { dado: Dado, provas: Vec<Record>, desde: Instant, ate: Instant }
 
+/// O mesmo, do jeito que fica guardado.
+struct CruGuardado { dados: Compacto, regs: u16, forma: Forma, desde: Instant, ate: Instant }
+#[derive(Clone, Copy)]
+enum Forma { Tem { apelido: bool }, Nao { inexistente: bool, soa: bool } }
+impl CruGuardado {
+    fn fechar(c: &Cru) -> Option<Self> {
+        let (dados, regs, forma) = match &c.dado {
+            Dado::Tem { regs, sigs, apelido } => (Compacto::fechar([&[&regs[..], &sigs[..]].concat(), &c.provas, &[]])?, regs.len(), Forma::Tem { apelido: *apelido }),
+            Dado::Nao { inexistente, soa } => (Compacto::fechar([soa.as_slice(), &c.provas, &[]])?, 0, Forma::Nao { inexistente: *inexistente, soa: soa.is_some() }),
+        };
+        Some(Self { dados, regs: regs as u16, forma, desde: c.desde, ate: c.ate })
+    }
+    fn abrir(&self) -> Option<Cru> {
+        let [mut r, provas, _] = self.dados.abrir()?;
+        let dado = match self.forma {
+            Forma::Tem { apelido } => { let sigs = r.split_off(self.regs as usize); Dado::Tem { regs: r, sigs, apelido } }
+            Forma::Nao { inexistente, soa } => Dado::Nao { inexistente, soa: if soa { r.pop() } else { None } },
+        };
+        Some(Cru { dado, provas, desde: self.desde, ate: self.ate })
+    }
+}
+struct ZonaGuardada { dados: Compacto, ate: Instant }
+impl ZonaGuardada {
+    fn fechar(z: &Zona) -> Option<Self> {
+        let ns: Vec<Record> = z.ns.iter().map(|n| Record::from_rdata(z.nome.clone(), 0, RData::NS(rdata::NS(n.clone())))).collect();
+        let cola: Vec<Record> = z.cola.iter().flat_map(|(n, l)| l.iter().map(|ip| Record::from_rdata(n.clone(), 0, match ip { IpAddr::V4(i) => RData::A(rdata::A(*i)), IpAddr::V6(i) => RData::AAAA(rdata::AAAA(*i)) }))).collect();
+        Some(Self { dados: Compacto::fechar([&ns, &[], &cola])?, ate: z.ate })
+    }
+    fn abrir(&self, nome: Name) -> Option<Zona> {
+        let [ns, _, cola] = self.dados.abrir()?;
+        let mut z = Zona { nome, ns: ns.iter().filter_map(|r| match &r.data { RData::NS(n) => Some(n.0.clone()), _ => None }).collect(), cola: HashMap::new(), ate: self.ate };
+        for r in &cola { if let Some(ip) = ip_de(r) { z.cola.entry(r.name.clone()).or_default().push(ip); } }
+        Some(z)
+    }
+}
+
 #[derive(Clone)]
 enum Estado { Segura(Arc<Vec<DNSKEY>>), Insegura, SemCorte }
 /// Zona assinada mais funda acima do nome, ou None se dali para baixo não há assinatura.
@@ -77,9 +114,11 @@ enum Classe { Resposta(Vec<(Name, RecordType, Cru)>), Delegacao(Zona, Vec<(Name,
 
 /// Um pedido de cliente: o que já gastou, e o caminho até aqui (para não andar em círculos).
 #[derive(Clone)]
-struct Pedido { perguntas: Arc<AtomicU32>, contas: Arc<AtomicU32>, caminho: Vec<(Name, RecordType)> }
+struct Pedido { perguntas: Arc<AtomicU32>, contas: Arc<AtomicU32>, caminho: Vec<(Name, RecordType)>,
+    /// a resposta deste nome vai para o cache do servidor: não precisa ficar guardada aqui também
+    so_passa: bool }
 impl Pedido {
-    fn novo() -> Self { Self { perguntas: Arc::default(), contas: Arc::default(), caminho: vec![] } }
+    fn novo() -> Self { Self { perguntas: Arc::default(), contas: Arc::default(), caminho: vec![], so_passa: false } }
     fn descer(&self, n: &Name, t: RecordType) -> R<Self> {
         let c = (n.clone(), t);
         if self.caminho.len() >= MAX_FUNDO as usize || self.caminho.contains(&c) { return Err(Erro::Limite); }
@@ -89,12 +128,13 @@ impl Pedido {
 
 pub struct Motor {
     op: Opcoes, rede: Rede, ipv6: AtomicBool, proibidas: Vec<IpNet>,
-    zonas: Mutex<LruCache<Name, Arc<Zona>>>,
-    crus: Mutex<LruCache<(Name, RecordType), Arc<Cru>>>,
-    estados: Mutex<LruCache<Name, (Estado, Instant)>>,
-    falhas: Mutex<LruCache<(Name, RecordType), (Erro, Instant)>>,
+    zonas: Mutex<LruCache<Chave, ZonaGuardada>>,
+    crus: Mutex<LruCache<Chave, CruGuardado>>,
+    estados: Mutex<LruCache<Chave, (Estado, Instant)>>,
+    falhas: Mutex<LruCache<Chave, (Erro, Instant)>>,
 }
 
+fn chave_zona(n: &Name) -> Chave { chave(n, RecordType::NS, 1) }
 fn agora_unix() -> u32 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32) }
 fn limitar(ttl: u32, min: u64, max: u64) -> Duration { Duration::from_secs((ttl as u64).clamp(min, max)) }
 fn ip_de(r: &Record) -> Option<IpAddr> { match &r.data { RData::A(a) => Some(a.0.into()), RData::AAAA(a) => Some(a.0.into()), _ => None } }
@@ -186,15 +226,32 @@ impl Motor {
         let (mut l, agora) = (self.zonas.lock().unwrap(), Instant::now());
         for k in (1..=nome.num_labels()).rev() {
             let n = nome.trim_to(k as usize);
-            match l.get(&n) { Some(z) if z.ate > agora => return z.clone(), Some(_) => { l.pop(&n); } None => {} }
+            let c = chave_zona(&n);
+            match l.get(&c) { Some(z) if z.ate > agora => if let Some(z) = z.abrir(n) { return Arc::new(z); }, Some(_) => { l.pop(&c); } None => {} }
         }
         self.raiz()
     }
     fn cru_guardado(&self, nome: &Name, tipo: RecordType) -> Option<Arc<Cru>> {
-        let mut l = self.crus.lock().unwrap(); let k = (nome.clone(), tipo);
-        match l.get(&k) { Some(c) if c.ate > Instant::now() => Some(c.clone()), Some(_) => { l.pop(&k); None } None => None }
+        let mut l = self.crus.lock().unwrap(); let k = chave(nome, tipo, 0);
+        match l.get(&k) { Some(c) if c.ate > Instant::now() => c.abrir().map(Arc::new), Some(_) => { l.pop(&k); None } None => None }
     }
-    fn guardar(&self, nome: Name, tipo: RecordType, c: Cru) -> Arc<Cru> { let c = Arc::new(c); self.crus.lock().unwrap().put((nome, tipo), c.clone()); c }
+    fn guardar(&self, nome: &Name, tipo: RecordType, c: Cru) -> Arc<Cru> {
+        if let Some(g) = CruGuardado::fechar(&c) { self.crus.lock().unwrap().put(chave(nome, tipo, 0), g); }
+        Arc::new(c)
+    }
+    /// Tira o que venceu, começando pelo menos usado.
+    pub fn faxina(&self) -> usize {
+        const POR_VEZ: usize = 20_000;
+        fn limpar<V>(l: &Mutex<LruCache<Chave, V>>, venceu: impl Fn(&V) -> bool) -> usize {
+            let mut l = l.lock().unwrap();
+            let mortas: Vec<Chave> = l.iter().rev().take(POR_VEZ).filter(|(_, v)| venceu(v)).map(|(k, _)| k.clone()).collect();
+            for k in &mortas { l.pop(k); }
+            mortas.len()
+        }
+        let a = Instant::now();
+        limpar(&self.crus, |c| c.ate <= a) + limpar(&self.zonas, |z| z.ate <= a) + limpar(&self.estados, |e| e.1 <= a) + limpar(&self.falhas, |f| f.1 <= a)
+    }
+    pub fn guardados(&self) -> [usize; 3] { [self.crus.lock().unwrap().len(), self.zonas.lock().unwrap().len(), self.estados.lock().unwrap().len()] }
 
     /// O dado cru de (nome, tipo): do que está guardado ou descendo pelas delegações.
     fn buscar<'a>(&'a self, nome: &'a Name, tipo: RecordType, p: &'a Pedido) -> Fut<'a, R<Arc<Cru>>> {
@@ -206,7 +263,7 @@ impl Motor {
                     return Ok(Arc::new(x));
                 }
             }
-            let k = (nome.clone(), tipo);
+            let k = chave(nome, tipo, 0);
             if let Some((e, ate)) = self.falhas.lock().unwrap().get(&k) { if *ate > Instant::now() { return Err(e.clone()); } }
             let p = p.descer(nome, tipo)?;
             let r = self.descer(nome, tipo, &p).await;
@@ -219,6 +276,7 @@ impl Motor {
         // o DS de uma zona é respondido pelo pai
         let onde = if tipo == RecordType::DS && !nome.is_root() { nome.base_name() } else { nome.clone() };
         let (mut z, mut voltou) = (self.zona_de(&onde), false);
+        let so_passa = p.so_passa && p.caminho.len() == 1 && !matches!(tipo, RecordType::DS | RecordType::DNSKEY);
         for _ in 0..MAX_DESCIDAS {
             match self.perguntar_zona(&z, nome, tipo, p).await {
                 Ok(Classe::Resposta(l)) => {
@@ -227,23 +285,23 @@ impl Motor {
                         let direto = n == *nome && t == tipo; let apelido = matches!(&c.dado, Dado::Tem { apelido: true, .. });
                         // DNAME vale por si; o CNAME que vem com ele é refeito aqui
                         if t == RecordType::DNAME && n != *nome { achado = Some(Arc::new(c)); break; }
-                        let a = self.guardar(n.clone(), t, c);
+                        let a = if direto && so_passa { Arc::new(c) } else { self.guardar(&n, t, c) };
                         if direto || (achado.is_none() && n == *nome && apelido) { achado = Some(a); }
                     }
                     return achado.ok_or(Erro::SemResposta);
                 }
-                Ok(Classe::Negativa(c)) => return Ok(self.guardar(nome.clone(), tipo, c)),
+                Ok(Classe::Negativa(c)) => return Ok(if so_passa { Arc::new(c) } else { self.guardar(nome, tipo, c) }),
                 Ok(Classe::Delegacao(nova, junto)) => {
-                    for (n, t, c) in junto { self.guardar(n, t, c); }
+                    for (n, t, c) in junto { self.guardar(&n, t, c); }
                     let nova = Arc::new(nova);
-                    self.zonas.lock().unwrap().put(nova.nome.clone(), nova.clone());
+                    if let Some(g) = ZonaGuardada::fechar(&nova) { self.zonas.lock().unwrap().put(chave_zona(&nova.nome), g); }
                     z = nova;
                 }
                 Ok(Classe::NaoServe) => return Err(Erro::SemResposta),
                 // ninguém da zona serviu. Se a delegação estava guardada pode ter mudado: esquece e desce de novo, uma vez
                 Err(Erro::SemResposta) if !voltou && !z.nome.is_root() => {
                     voltou = true;
-                    self.zonas.lock().unwrap().pop(&z.nome);
+                    self.zonas.lock().unwrap().pop(&chave_zona(&z.nome));
                     z = self.zona_de(&z.nome.base_name());
                 }
                 Err(e) => return Err(e),
@@ -335,10 +393,10 @@ impl Motor {
 
     // ---------- validar ----------
     fn estado(&self, z: &Name) -> Option<Estado> {
-        let mut l = self.estados.lock().unwrap();
-        match l.get(z) { Some((e, ate)) if *ate > Instant::now() => Some(e.clone()), Some(_) => { l.pop(z); None } None => None }
+        let mut l = self.estados.lock().unwrap(); let c = chave_zona(z);
+        match l.get(&c) { Some((e, ate)) if *ate > Instant::now() => Some(e.clone()), Some(_) => { l.pop(&c); None } None => None }
     }
-    fn anotar(&self, z: &Name, e: Estado, ate: Instant) { self.estados.lock().unwrap().put(z.clone(), (e, ate.min(Instant::now() + Duration::from_secs(HORA)))); }
+    fn anotar(&self, z: &Name, e: Estado, ate: Instant) { self.estados.lock().unwrap().put(chave_zona(z), (e, ate.min(Instant::now() + Duration::from_secs(HORA)))); }
 
     async fn chaves_da_raiz(&self, p: &Pedido) -> R<Arc<Vec<DNSKEY>>> {
         let r = Name::root();
@@ -350,7 +408,7 @@ impl Motor {
         if conferir(regs, sigs, &r, &fortes, agora_unix(), &p.contas).is_none() { self.esquecer(&r, RecordType::DNSKEY); return Err(Erro::Forjado("a chave da raiz não confere com a âncora".into())); }
         let k = Arc::new(todas); self.anotar(&r, Estado::Segura(k.clone()), c.ate); Ok(k)
     }
-    fn esquecer(&self, n: &Name, t: RecordType) { self.crus.lock().unwrap().pop(&(n.clone(), t)); }
+    fn esquecer(&self, n: &Name, t: RecordType) { self.crus.lock().unwrap().pop(&chave(n, t, 0)); }
 
     /// Desce da raiz até o nome pela cadeia de DS.
     fn cadeia<'a>(&'a self, nome: &'a Name, p: &'a Pedido) -> Fut<'a, R<Cadeia>> {
@@ -435,7 +493,7 @@ impl Motor {
     // ---------- responder ----------
     async fn resolver(&self, nome: &Name, tipo: RecordType, com_sigs: bool) -> R<Answer> {
         let (mut n, mut saida, mut ttl_total, mut vistos) = (nome.to_lowercase(), vec![], u32::MAX, vec![]);
-        let base = Pedido::novo();
+        let mut base = Pedido::novo(); base.so_passa = true;
         for _ in 0..MAX_APELIDOS {
             if vistos.contains(&n) { return Err(Erro::Limite); }
             vistos.push(n.clone());
@@ -459,6 +517,7 @@ impl Motor {
                     let Some(d) = destino(regs, &n) else { return Err(Erro::SemResposta) };
                     if regs[0].record_type() == RecordType::DNAME { let mut r = Record::from_rdata(n.clone(), ttl, RData::CNAME(rdata::CNAME(d.clone()))); r.proof = prova; saida.push(r); }
                     n = d;
+                    base.so_passa = false;   // o destino pode servir a outros apelidos
                 }
                 Dado::Nao { inexistente, soa } => {
                     let t = soa.as_ref().map_or(SEM_SOA_S, |r| match &r.data { RData::SOA(s) => r.ttl.min(s.minimum), _ => SEM_SOA_S }).saturating_sub(passou);
@@ -576,6 +635,18 @@ mod testes {
         assert!(!faz(vec![com(apelido("a.", "b."), Secure)], vec![com(soa("b."), Insecure)]));   // s.opoxv.com
         assert!(!faz(vec![com(apelido("a.", "b."), Secure)], vec![]));   // negativa sem SOA no fim
         assert!(faz(vec![], vec![com(soa("b."), Secure)]));
+    }
+    #[test]
+    fn guardado_abre_igual() {
+        let agora = Instant::now();
+        for dado in [Dado::Tem { regs: vec![a("x.ex.", [1, 1, 1, 1]), a("x.ex.", [1, 1, 1, 2])], sigs: vec![], apelido: false }, Dado::Tem { regs: vec![apelido("x.ex.", "y.ex.")], sigs: vec![soa("s.")], apelido: true },
+            Dado::Nao { inexistente: true, soa: Some(soa("ex.")) }, Dado::Nao { inexistente: false, soa: None }] {
+            let c = Cru { dado, provas: vec![ns("p.ex.", "q.")], desde: agora, ate: agora };
+            assert_eq!(format!("{:?}", CruGuardado::fechar(&c).unwrap().abrir().unwrap()), format!("{c:?}"));
+        }
+        let z = Zona { nome: n("ex."), ns: vec![n("a.ex."), n("b.org.")], cola: HashMap::from([(n("a.ex."), vec!["9.9.9.9".parse().unwrap(), "2620:fe::9".parse().unwrap()])]), ate: agora };
+        let v = ZonaGuardada::fechar(&z).unwrap().abrir(n("ex.")).unwrap();
+        assert_eq!((v.ns, v.cola), (z.ns, z.cola));
     }
     #[test]
     fn nao_anda_em_circulos() {

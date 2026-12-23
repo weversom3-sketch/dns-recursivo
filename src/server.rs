@@ -179,6 +179,12 @@ impl Resolver {
         }
         let query = req.queries[0].clone();
 
+        // Só a internet (IN). O cache e o motor não distinguem classe: outra não pode receber a resposta desta.
+        if query.query_class() != DNSClass::IN {
+            resp.metadata.response_code = ResponseCode::Refused;
+            return self.finish(resp, limit, started);
+        }
+
         match query.query_type() {
             // Transferência de zona não faz sentido num recursivo.
             RecordType::AXFR | RecordType::IXFR => {

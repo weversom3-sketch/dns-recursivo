@@ -9,7 +9,8 @@
 
 use crate::upstream::Answer;
 use hickory_proto::op::{Query, ResponseCode};
-use hickory_proto::rr::{DNSClass, Record, RecordType};
+use crate::compacto::{chave, Chave, Compacto};
+use hickory_proto::rr::Record;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
@@ -55,25 +56,28 @@ pub enum Achado {
     Vencido(Answer),
 }
 
-#[derive(Hash, PartialEq, Eq, Clone, Debug)]
-struct Key {
-    name: String,
-    rtype: RecordType,
-    class: DNSClass,
-    dnssec_ok: bool,
-}
+/// Resposta negativa vencida ainda serve de reserva por este tempo, e não pelas 24 h das outras: nomes inventados não enchem a memória.
+const NEGATIVA_VENCIDA_VALE: Duration = Duration::from_secs(600);
+/// Quantas das menos usadas a faxina olha por vez.
+const FAXINA: usize = 20_000;
 
 struct Entry {
-    answer: Answer,
+    dados: Compacto,
+    rcode: ResponseCode,
     stored_at: Instant,
     expires_at: Instant,
+    /// Depois daqui não serve nem como vencida.
+    fim: Instant,
     ttl: Duration,
     prefetch_pedido: bool,
+}
+impl Entry {
+    fn abrir(&self) -> Option<Answer> { let [answers, authority, _] = self.dados.abrir()?; Some(Answer { rcode: self.rcode, answers, authority, ttl: self.ttl }) }
 }
 
 pub struct Cache {
     cfg: CacheConfig,
-    inner: Mutex<LruCache<Key, Entry>>,
+    inner: Mutex<LruCache<Chave, Entry>>,
 }
 
 impl Cache {
@@ -82,13 +86,17 @@ impl Cache {
         Self { cfg, inner: Mutex::new(LruCache::new(cap)) }
     }
 
-    fn key(q: &Query, dnssec_ok: bool) -> Key {
-        Key {
-            name: q.name().to_ascii().to_ascii_lowercase(),
-            rtype: q.query_type(),
-            class: q.query_class(),
-            dnssec_ok,
-        }
+    fn key(q: &Query, dnssec_ok: bool) -> Chave {
+        // a classe é sempre IN: o servidor recusa as outras antes
+        chave(q.name(), q.query_type(), dnssec_ok as u8)
+    }
+
+    /// Tira o que já não serve nem como vencido, começando pelo menos usado.
+    pub fn faxina(&self, now: Instant) -> usize {
+        let mut l = self.inner.lock().unwrap();
+        let mortas: Vec<Chave> = l.iter().rev().take(FAXINA).filter(|(_, e)| now >= e.fim).map(|(k, _)| k.clone()).collect();
+        for k in &mortas { l.pop(k); }
+        mortas.len()
     }
 
     pub fn len(&self) -> usize {
@@ -120,8 +128,8 @@ impl Cache {
         let mut inner = self.inner.lock().unwrap();
         let entry = inner.get_mut(&key)?;
         if now >= entry.expires_at {
-            if self.cfg.serve_expired && now < entry.expires_at + self.cfg.serve_expired_ttl {
-                let mut a = entry.answer.clone();
+            if now < entry.fim {
+                let mut a = entry.abrir()?;
                 let t = self.cfg.serve_expired_reply_ttl;
                 a.answers.iter_mut().chain(a.authority.iter_mut()).for_each(|r| r.ttl = t);
                 a.ttl = Duration::from_secs(t as u64);
@@ -139,7 +147,7 @@ impl Cache {
             entry.prefetch_pedido = true;
         }
         let elapsed = now.duration_since(entry.stored_at).as_secs() as u32;
-        let mut a = entry.answer.clone();
+        let mut a = entry.abrir()?;
         a.answers.iter_mut().chain(a.authority.iter_mut()).for_each(|r| age(r, elapsed));
         a.ttl = restante;
         Some(Achado::Valido { resposta: a, prefetch })
@@ -162,8 +170,7 @@ impl Cache {
             // TTL 0 (o Sicoob publica tudo assim): não vale como resposta guardada, mas com serve-expired fica
             // como vencida, para entregar se a consulta nova falhar ou demorar (o Unbound faz o mesmo).
             if self.cfg.serve_expired && !negative {
-                let entry = Entry { answer: answer.clone(), stored_at: now, expires_at: now, ttl, prefetch_pedido: false };
-                self.inner.lock().unwrap().put(Self::key(q, dnssec_ok), entry);
+                self.guardar(q, dnssec_ok, answer, now, false);
             }
             return;
         }
@@ -175,8 +182,14 @@ impl Cache {
             .chain(stored.authority.iter_mut())
             .for_each(|r| r.ttl = r.ttl.min(cap).max(self.cfg.min_ttl.as_secs() as u32));
         stored.ttl = ttl;
-        let entry = Entry { answer: stored, stored_at: now, expires_at: now + ttl, ttl, prefetch_pedido: false };
-        self.inner.lock().unwrap().put(Self::key(q, dnssec_ok), entry);
+        self.guardar(q, dnssec_ok, &stored, now, negative);
+    }
+    fn guardar(&self, q: &Query, dnssec_ok: bool, a: &Answer, now: Instant, negativa: bool) {
+        let Some(dados) = Compacto::fechar([&a.answers, &a.authority, &[]]) else { return };
+        let expires_at = now + a.ttl;
+        let sobra = if !self.cfg.serve_expired { Duration::ZERO } else if negativa { self.cfg.serve_expired_ttl.min(NEGATIVA_VENCIDA_VALE) } else { self.cfg.serve_expired_ttl };
+        let e = Entry { dados, rcode: a.rcode, stored_at: now, expires_at, fim: expires_at + sobra, ttl: a.ttl, prefetch_pedido: false };
+        self.inner.lock().unwrap().put(Self::key(q, dnssec_ok), e);
     }
 }
 
@@ -187,7 +200,7 @@ fn age(r: &mut Record, elapsed: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::rr::{Name, RData, rdata::A};
+    use hickory_proto::rr::{Name, RData, RecordType, rdata::A};
     use std::str::FromStr;
 
     fn q(name: &str) -> Query {
@@ -234,6 +247,18 @@ mod tests {
         }
         assert!(c.get_at(&q("site.com."), false, t0 + Duration::from_secs(61)).is_none());
         assert!(c.consultar_at(&q("site.com."), false, t0 + Duration::from_secs(60 + 3601)).is_none());
+    }
+
+    #[test]
+    fn faxina_tira_so_o_que_nao_serve_mais() {
+        let c = Cache::new(CacheConfig { serve_expired: true, ..Default::default() });
+        let t0 = Instant::now();
+        c.insert_at(&q("site.com."), false, &a_answer("site.com.", 60), t0);
+        c.insert_at(&q("x1.site.com."), false, &Answer { rcode: ResponseCode::NXDomain, answers: vec![], authority: vec![], ttl: Duration::from_secs(60) }, t0);
+        assert_eq!(c.faxina(t0 + Duration::from_secs(600)), 0);
+        assert_eq!(c.faxina(t0 + Duration::from_secs(700)), 1);   // a inventada sai; o site fica de reserva por 24 h
+        assert!(matches!(c.consultar_at(&q("site.com."), false, t0 + Duration::from_secs(700)), Some(Achado::Vencido(_))));
+        assert_eq!(c.faxina(t0 + Duration::from_secs(90_000)), 1);
     }
 
     #[test]
