@@ -5,8 +5,8 @@ raiz e segue até o dono do nome, sem depender do Google nem da Cloudflare. Conf
 respostas em cache e fala o mesmo formato de estatísticas do Unbound.
 
 > [!WARNING]
-> **Em avaliação: ainda não atende clientes.** O motor próprio nasceu em 23/12/2026 e está em teste lado a lado com o
-> Unbound. Só vai para produção se não falhar mais que ele durante uma semana seguida.
+> **Novo, em avaliação.** O motor próprio nasceu em 23/12/2026 e está nos primeiros dias de uso, comparado com o Unbound.
+> Mantenha o Unbound instalado para poder voltar.
 > A última versão com o motor da biblioteca Hickory está na marca `v0.4.5-hickory`.
 
 ## Como está o teste
@@ -60,7 +60,7 @@ O script descobre o processador, baixa o pacote certo, confere o sha256, instala
 curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s tvbox
 ```
 
-**No lugar do Unbound** de uma máquina (porta 53). Só depois da avaliação acima terminar:
+**No lugar do Unbound** de uma máquina (porta 53). Leia antes o aviso do começo:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/weversom3-sketch/revolution-dns/main/instalar.sh | sudo sh -s producao
 ```
@@ -115,6 +115,12 @@ Para conferir um arquivo sem ligar o DNS: `revolution-dns validar config.toml`.
 
 Depois de mudar só as redes ou os bloqueios: `systemctl reload revolution-dns` (não reinicia nem esvazia o cache). As outras opções pedem `restart`.
 
+## Pelo painel do System Revolution
+
+O painel instala, configura e atualiza este DNS (Administração → DNS), sem SSH. Ele usa os pacotes de `dist/`. Para uma versão
+nova chegar lá: aumente a versão no `Cargo.toml`, rode `deploy/empacotar.sh`, junte tudo no ramo `main` e, na pasta do
+`system-revolution`, use `tools/componente.sh dns` e `./update.sh --dns`. Cada servidor só muda quando alguém clica em atualizar.
+
 ## Compilar e testar
 
 ```bash
@@ -142,14 +148,13 @@ sh deploy/empacotar.sh                        # pacotes para x86_64, ARM 64 e AR
 O formato das mensagens DNS e a criptografia vêm da [hickory-proto](https://github.com/hickory-dns/hickory-dns) e da
 [ring](https://github.com/briansmith/ring). Criptografia não se escreve em casa.
 
-## O que falta para produção
+## O que falta
 
-1. Uma semana lado a lado com o Unbound, sem falhar mais que ele, e depois um teste numa TV box sem atender clientes.
+1. Uma semana seguida sem falhar mais que o Unbound.
    Ainda não tem: `aggressive-nsec` e `prefetch-key`. A minimização de nome não é feita: o nome inteiro vai a cada servidor do caminho.
 2. Testes automáticos com zonas assinadas de mentira, para a validação inteira rodar sem internet.
 3. Limite de consultas por cliente (proteção contra cliente infectado).
 4. Vários sockets UDP na mesma porta (`SO_REUSEPORT`) para usar todos os núcleos em pico (o buffer UDP já foi aumentado).
-5. Recarregar a lista de bloqueio sem reiniciar.
-6. Serviço systemd rodando sem root (`CAP_NET_BIND_SERVICE`).
+5. Serviço systemd rodando sem root (`CAP_NET_BIND_SERVICE`).
 
 O que mudou em cada versão está no [`CHANGELOG.md`](CHANGELOG.md).
