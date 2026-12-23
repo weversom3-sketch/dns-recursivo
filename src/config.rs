@@ -95,6 +95,8 @@ impl Default for CacheSection {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecursorSection {
+    /// Só há o motor próprio (src/motor) desde a 0.5.0. Aceita, para configurações antigas não darem erro.
+    pub motor: String,
     /// Valida DNSSEC (respostas forjadas viram SERVFAIL).
     pub dnssec: bool,
     /// Varia maiúsculas/minúsculas nas consultas de saída (0x20), dificulta envenenamento.
@@ -103,25 +105,23 @@ pub struct RecursorSection {
     pub roots: Vec<String>,
     /// Redes que o recursor nunca consulta (as privadas já são bloqueadas).
     pub deny_servers: Vec<String>,
-    /// Respostas guardadas dentro do recursor. Com DNSSEC são dois caches desse tamanho.
+    /// Dados guardados dentro do motor: servidores, chaves e apelidos (as respostas prontas ficam em [cache]).
     pub record_cache_size: usize,
     /// IPv6 para falar com os servidores lá fora: "auto" (confere sozinho), "sim" ou "nao".
     pub ipv6: String,
-    /// true: desiste quando um pedaço do nome responde NXDOMAIN (RFC 8020 estrita).
-    /// false, o padrão, como o Unbound: tenta o nome completo (há servidores que erram nisso).
+    /// Sem efeito desde a 0.5.0 (o motor pergunta o nome inteiro). Aceita, para configurações antigas não darem erro.
     pub qname_estrita: bool,
     /// Domínios tratados como sem DNSSEC, como o domain-insecure do Unbound. Para domínios
     /// não assinados cujo servidor responde fora do padrão e a validação erra (ex.: ovscdns.com).
     pub dominios_inseguros: Vec<String>,
-    /// Máximo de etapas para resolver um nome (cada apelido CNAME e cada pedaço do nome contam).
-    /// O padrão da biblioteca (24) não basta para cadeias longas como a do SharePoint
-    /// (5 apelidos em 3 zonas, nomes de até 11 partes): dava SERVFAIL "recursion depth exceeded".
+    /// Sem efeito desde a 0.5.0 (os limites são do motor). Aceita, para configurações antigas não darem erro.
     pub limite_recursao: u8,
 }
 
 impl Default for RecursorSection {
     fn default() -> Self {
         Self {
+            motor: "proprio".into(),
             dnssec: true,
             case_randomization: false,
             roots: vec![],

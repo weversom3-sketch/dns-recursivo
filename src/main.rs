@@ -11,7 +11,8 @@ use revolution_dns::metrics::{self, Metrics};
 use revolution_dns::dnstap::Dnstap;
 use revolution_dns::server::{self, Limits, OpcoesResposta, Resolver};
 use hickory_proto::rr::Name;
-use revolution_dns::upstream::{ipv6_sai, RecursorOptions, RecursorUpstream, ROOT_HINTS};
+use revolution_dns::motor::{self, Motor};
+use revolution_dns::upstream::{ipv6_sai, ROOT_HINTS};
 use std::net::{IpAddr, SocketAddr};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -23,7 +24,7 @@ use tokio::net::{TcpListener, UdpSocket};
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,hickory_recursor=warn,hickory_proto=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,hickory_proto=error".into()),
         )
         .init();
     if let Err(e) = run().await {
@@ -35,19 +36,16 @@ async fn main() {
 /// Quanto esperar a resposta de uma raiz por IPv6.
 const PRAZO_IPV6: Duration = Duration::from_secs(2);
 
-/// Confere o IPv6 a cada 30 segundos e liga/desliga no recursor. Só troca depois de
+/// Confere o IPv6 a cada 30 segundos e liga/desliga no motor. Só troca depois de
 /// duas conferências iguais seguidas, para uma perda isolada não mexer em nada.
-async fn vigiar_ipv6(u: Arc<RecursorUpstream>, raizes: Vec<IpAddr>) {
+async fn vigiar_ipv6(u: Arc<Motor>, raizes: Vec<IpAddr>) {
     let mut anterior = u.ipv6_em_uso();
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
         let agora = ipv6_sai(&raizes, PRAZO_IPV6).await;
         if agora != u.ipv6_em_uso() && agora == anterior {
-            match u.usar_ipv6(agora) {
-                Ok(()) if agora => tracing::warn!("IPv6 voltou a sair; usando IPv6 com os servidores lá fora"),
-                Ok(()) => tracing::warn!("IPv6 não sai para a internet; usando só IPv4 com os servidores lá fora"),
-                Err(e) => tracing::error!(%e, "não consegui trocar o recursor"),
-            }
+            u.usar_ipv6(agora);
+            if agora { tracing::warn!("IPv6 voltou a sair; usando IPv6 com os servidores lá fora") } else { tracing::warn!("IPv6 não sai para a internet; usando só IPv4 com os servidores lá fora") }
         }
         anterior = agora;
     }
@@ -96,22 +94,22 @@ async fn run() -> Result<(), String> {
         .iter()
         .map(|s| s.parse().map_err(|_| format!("rede inválida em deny_servers: {s}")))
         .collect::<Result<_, _>>()?;
-    let opcoes = RecursorOptions {
-        roots,
-        dnssec_validate: cfg.recursor.dnssec,
-        case_randomization: cfg.recursor.case_randomization,
-        deny_servers,
-        record_cache_size: cfg.recursor.record_cache_size,
-        qname_estrita: cfg.recursor.qname_estrita,
-        limite_recursao: cfg.recursor.limite_recursao,
-        dominios_inseguros: cfg
-            .recursor
-            .dominios_inseguros
-            .iter()
-            .map(|d| Name::from_ascii(d).map(|n| n.to_lowercase()).map_err(|_| format!("domínio inválido em dominios_inseguros: {d}")))
-            .collect::<Result<_, _>>()?,
+    let inseguros = cfg
+        .recursor
+        .dominios_inseguros
+        .iter()
+        .map(|d| Name::from_ascii(d).map(|n| n.to_lowercase()).map_err(|_| format!("domínio inválido em dominios_inseguros: {d}")))
+        .collect::<Result<_, _>>()?;
+    let validating = cfg.recursor.dnssec;
+    let opcoes = motor::Opcoes {
+        dnssec: validating,
+        embaralhar: cfg.recursor.case_randomization,
+        proibidas: deny_servers,
+        inseguros,
+        cache: cfg.recursor.record_cache_size,
+        ..motor::Opcoes::novas(roots)
     };
-    let raizes_v6: Vec<IpAddr> = opcoes.roots.iter().copied().filter(IpAddr::is_ipv6).collect();
+    let raizes_v6: Vec<IpAddr> = opcoes.raizes.iter().copied().filter(IpAddr::is_ipv6).collect();
     let ipv6_auto = match cfg.recursor.ipv6.as_str() {
         "auto" => true,
         "sim" | "nao" => false,
@@ -123,12 +121,22 @@ async fn run() -> Result<(), String> {
         _ => ipv6_sai(&raizes_v6, PRAZO_IPV6).await,
     };
     tracing::info!(ipv6 = ipv6_inicial, modo = %cfg.recursor.ipv6, "IPv6 para os servidores lá fora");
-    let upstream = Arc::new(RecursorUpstream::com_ipv6(opcoes, ipv6_inicial)?);
-    let validating = upstream.is_validating();
-    if ipv6_auto {
-        let u = upstream.clone();
-        tokio::spawn(vigiar_ipv6(u, raizes_v6));
+    if cfg.recursor.motor != "proprio" {
+        tracing::warn!(motor = %cfg.recursor.motor, "a opção motor não existe mais: só há o motor próprio");
     }
+    let upstream = Arc::new(Motor::novo(opcoes, ipv6_inicial));
+    if ipv6_auto {
+        tokio::spawn(vigiar_ipv6(upstream.clone(), raizes_v6));
+    }
+    let f = upstream.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let n = f.faxina();
+            let [crus, zonas, estados] = f.guardados();
+            tracing::debug!(n, crus, zonas, estados, "faxina do motor");
+        }
+    });
 
     let cache = Cache::new(CacheConfig {
         max_entries: cfg.cache.max_entries,
@@ -172,6 +180,9 @@ async fn run() -> Result<(), String> {
             .com_respostas(respostas)
             .com_dnstap(dnstap),
     );
+
+    let r = resolver.clone();
+    tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_secs(30)).await; r.cache.faxina(std::time::Instant::now()); } });
 
     let mut tasks = Vec::new();
     for addr in &cfg.listen {

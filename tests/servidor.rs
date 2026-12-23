@@ -174,6 +174,18 @@ async fn resposta_grande_trunca_no_udp_e_vai_inteira_no_tcp() {
 }
 
 #[tokio::test]
+async fn outra_classe_e_recusada_mesmo_com_o_nome_em_cache() {
+    let a = subir(&["127.0.0.0/8"], &[], Duration::ZERO, Limits::default()).await;
+    assert_eq!(udp(a.addr, &consulta("www.exemplo.com.", RecordType::A, false)).await.answers.len(), 1);
+    let mut q = Query::query(Name::from_str("www.exemplo.com.").unwrap(), RecordType::A);
+    q.set_query_class(hickory_proto::rr::DNSClass::CH);
+    let mut m = Message::new(7, MessageType::Query, OpCode::Query);
+    m.add_query(q);
+    let r = udp(a.addr, &m.to_vec().unwrap()).await;
+    assert_eq!((r.metadata.response_code, r.answers.len(), a.falso.chamadas.load(Ordering::SeqCst)), (ResponseCode::Refused, 0, 1));
+}
+
+#[tokio::test]
 async fn any_e_axfr_nao_sao_atendidos() {
     let a = subir(&["127.0.0.1"], &[], Duration::ZERO, Limits::default()).await;
     let r = udp(a.addr, &consulta("exemplo.com.", RecordType::ANY, false)).await;
