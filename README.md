@@ -113,6 +113,8 @@ prefetch = true
 
 Para conferir um arquivo sem ligar o DNS: `revolution-dns validar config.toml`.
 
+Depois de mudar só as redes ou os bloqueios: `systemctl reload revolution-dns` (não reinicia nem esvazia o cache). As outras opções pedem `restart`.
+
 ## Compilar e testar
 
 ```bash

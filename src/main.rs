@@ -9,7 +9,7 @@ use revolution_dns::cache::{Cache, CacheConfig};
 use revolution_dns::config::Config;
 use revolution_dns::metrics::{self, Metrics};
 use revolution_dns::dnstap::Dnstap;
-use revolution_dns::server::{self, Limits, OpcoesResposta, Resolver};
+use revolution_dns::server::{self, Limits, OpcoesResposta, Regras, Resolver};
 use hickory_proto::rr::Name;
 use revolution_dns::motor::{self, Motor};
 use revolution_dns::upstream::{ipv6_sai, ROOT_HINTS};
@@ -61,8 +61,8 @@ async fn run() -> Result<(), String> {
     if args.get(1).map(String::as_str) == Some("validar") {
         let arq = args.get(2).ok_or("uso: revolution-dns validar ARQUIVO")?;
         let cfg = Config::from_file(arq)?;
-        Acl::parse(&cfg.acl.allow)?;
-        println!("{arq}: configuração válida ({} redes liberadas)", cfg.acl.allow.len());
+        let r = ler_regras(&cfg)?;
+        println!("{arq}: configuração válida ({} redes liberadas, {} domínios bloqueados)", r.acl.len(), r.blocklist.len());
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("consultar") {
@@ -75,13 +75,12 @@ async fn run() -> Result<(), String> {
         return print_stats(addr).await;
     }
     let path = args.get(1).cloned().unwrap_or_else(|| "config.toml".into());
+    // Antes de tudo: sem isto, um SIGHUP durante a partida (até 2 s conferindo o IPv6) encerraria o programa.
+    // O que chegar agora fica guardado e vira uma releitura assim que o DNS estiver montado.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).map_err(|e| e.to_string())?;
     let cfg = Config::from_file(&path)?;
 
-    let acl = Acl::parse(&cfg.acl.allow)?;
-    let blocklist = match &cfg.blocklist.file {
-        Some(f) => Blocklist::from_file(f).map_err(|e| format!("não consegui ler a lista de bloqueio {f}: {e}"))?,
-        None => Blocklist::default(),
-    };
+    let Regras { acl, blocklist } = ler_regras(&cfg)?;
 
     let roots: Vec<IpAddr> = if cfg.recursor.roots.is_empty() {
         ROOT_HINTS.iter().map(|s| s.parse().unwrap()).collect()
@@ -181,6 +180,25 @@ async fn run() -> Result<(), String> {
             .com_dnstap(dnstap),
     );
 
+    contar_regras(&resolver);
+    // SIGHUP (systemctl reload): relê as redes e os bloqueios sem reiniciar nem perder o cache.
+    // Com erro no arquivo, continua com as regras que já valiam.
+    let (r, arq) = (resolver.clone(), path.clone());
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            match Config::from_file(&arq).and_then(|c| ler_regras(&c)) {
+                Ok(novas) => {
+                    r.trocar_regras(novas);
+                    contar_regras(&r);
+                    r.metrics.recargas.fetch_add(1, Ordering::Relaxed);
+                    let g = r.regras();
+                    tracing::info!(redes = g.acl.len(), bloqueados = g.blocklist.len(), "redes e bloqueios relidos (as outras opções só mudam reiniciando)");
+                }
+                Err(e) => tracing::error!("não reli a configuração, continuo com as regras de antes: {e}"),
+            }
+        }
+    });
+
     let r = resolver.clone();
     tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_secs(30)).await; r.cache.faxina(std::time::Instant::now()); } });
 
@@ -224,11 +242,26 @@ async fn run() -> Result<(), String> {
         tracing::info!(%addr, "estatísticas em HTTP");
         tasks.push(tokio::spawn(metrics::serve(l, metrics)));
     }
-    tracing::info!(dnssec = validating, bloqueados = resolver.blocklist.len(), "Revolution DNS no ar");
+    tracing::info!(dnssec = validating, bloqueados = resolver.regras().blocklist.len(), "Revolution DNS no ar");
 
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
     tracing::info!("encerrando");
     Ok(())
+}
+
+fn ler_regras(cfg: &Config) -> Result<Regras, String> {
+    let acl = Acl::parse(&cfg.acl.allow)?;
+    let blocklist = match &cfg.blocklist.file {
+        Some(f) => Blocklist::from_file(f).map_err(|e| format!("não consegui ler a lista de bloqueio {f}: {e}"))?,
+        None => Blocklist::default(),
+    };
+    Ok(Regras { acl, blocklist })
+}
+
+fn contar_regras(r: &Resolver) {
+    let g = r.regras();
+    r.metrics.redes.store(g.acl.len() as u64, Ordering::Relaxed);
+    r.metrics.bloqueados.store(g.blocklist.len() as u64, Ordering::Relaxed);
 }
 
 async fn print_stats(addr: &str) -> Result<(), String> {

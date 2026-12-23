@@ -12,7 +12,7 @@ use hickory_proto::rr::{DNSClass, RecordType};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -50,9 +50,14 @@ impl Default for Limits {
 
 type InflightKey = (String, RecordType, DNSClass, bool);
 
-pub struct Resolver {
+/// O que pode mudar sem reiniciar (SIGHUP): quem consulta e o que é bloqueado.
+pub struct Regras {
     pub acl: Acl,
     pub blocklist: Blocklist,
+}
+
+pub struct Resolver {
+    regras: RwLock<Arc<Regras>>,
     pub cache: Cache,
     pub upstream: Arc<dyn Upstream>,
     pub metrics: Arc<Metrics>,
@@ -92,8 +97,7 @@ impl Resolver {
         limits: Limits,
     ) -> Self {
         Self {
-            acl,
-            blocklist,
+            regras: RwLock::new(Arc::new(Regras { acl, blocklist })),
             cache,
             upstream,
             metrics,
@@ -103,6 +107,15 @@ impl Resolver {
             inflight: Mutex::new(HashMap::new()),
             rodizio: AtomicUsize::new(0),
         }
+    }
+
+    pub fn regras(&self) -> Arc<Regras> {
+        self.regras.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Passa a usar outras redes e outra lista de bloqueio. O cache fica: o bloqueio é conferido antes dele.
+    pub fn trocar_regras(&self, r: Regras) {
+        *self.regras.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(r);
     }
 
     pub fn com_respostas(mut self, o: OpcoesResposta) -> Self {
@@ -150,7 +163,8 @@ impl Resolver {
         resp.metadata.recursion_available = true;
         resp.queries = req.queries.clone();
 
-        if !self.acl.is_allowed(src) {
+        let regras = self.regras();
+        if !regras.acl.is_allowed(src) {
             m.refused_acl.fetch_add(1, Relaxed);
             resp.metadata.recursion_available = false;
             resp.metadata.response_code = ResponseCode::Refused;
@@ -199,7 +213,7 @@ impl Resolver {
             _ => {}
         }
 
-        if self.blocklist.is_blocked(query.name()) {
+        if regras.blocklist.is_blocked(query.name()) {
             m.blocked.fetch_add(1, Relaxed);
             resp.metadata.response_code = ResponseCode::NXDomain;
             return self.finish(resp, limit, started);
