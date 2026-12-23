@@ -2,24 +2,15 @@
 //! Casos que davam SERVFAIL nas TV box e o Unbound/1.1.1.1 respondem, e os que precisam continuar barrados.
 use hickory_proto::op::{Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
-use revolution_dns::upstream::{RecursorOptions, RecursorUpstream, Upstream, ROOT_HINTS};
+use revolution_dns::motor::{Motor, Opcoes};
+use revolution_dns::upstream::{Upstream, ROOT_HINTS};
 
-fn upstream() -> RecursorUpstream {
-    let opts = RecursorOptions {
-        roots: ROOT_HINTS.iter().map(|x| x.parse().unwrap()).collect(),
-        dnssec_validate: true,
-        case_randomization: false,
-        deny_servers: vec![],
-        record_cache_size: 20000,
-        qname_estrita: false,
-        // sem a lista da Tencent: a prova pela cadeia de DS precisa bastar sozinha
-        dominios_inseguros: vec![],
-        limite_recursao: 64,
-    };
-    RecursorUpstream::com_ipv6(opts, false).unwrap()
+/// Sem a lista de dominios_inseguros: a prova pela cadeia de DS precisa bastar sozinha.
+fn upstream() -> Motor {
+    Motor::novo(Opcoes { cache: 20_000, ..Opcoes::novas(ROOT_HINTS.iter().map(|x| x.parse().unwrap()).collect()) }, false)
 }
 
-async fn rcode(u: &RecursorUpstream, nome: &str, tipo: RecordType) -> ResponseCode {
+async fn rcode(u: &Motor, nome: &str, tipo: RecordType) -> ResponseCode {
     u.resolve(Query::query(Name::from_ascii(nome).unwrap(), tipo), true).await.rcode
 }
 
@@ -55,4 +46,22 @@ async fn dnssec_quebrado_continua_servfail() {
     let r = u.resolve(Query::query(Name::from_ascii("www.isc.org.").unwrap(), RecordType::A), true).await;
     assert_eq!(r.rcode, ResponseCode::NoError);
     assert!(r.answers.iter().all(|x| x.proof == hickory_proto::dnssec::Proof::Secure));
+}
+
+/// Causas de falha achadas em 23/12/2026 com os 200 mil sites mais acessados. São sites de outros: se um mudar, troque por outro do mesmo tipo.
+#[tokio::test]
+#[ignore]
+async fn servidores_fora_do_padrao() {
+    let u = upstream();
+    for (nome, tipo) in [
+        ("factors.ai.", RecordType::A),                  // zona assinada com apelido no topo
+        ("www.shoppersdrugmart.ca.", RecordType::AAAA),  // delegação sem DS respondida pelo pai
+        ("www.eurojackpot.de.", RecordType::A),          // assinatura velha conforme o formato da pergunta
+        ("d-zone.ca.", RecordType::HTTPS),               // dois dos quatro servidores estragam o NSEC
+        ("qh-cdn.com.", RecordType::AAAA),               // "não há" sem SOA
+        ("www.wildfire.gov.", RecordType::HTTPS),        // servidor ignora o tipo HTTPS
+        ("ycxrl.com.", RecordType::AAAA),                // SOA de fora da zona
+    ] {
+        assert_eq!(rcode(&u, nome, tipo).await, ResponseCode::NoError, "{nome} {tipo}");
+    }
 }

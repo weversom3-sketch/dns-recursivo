@@ -1,15 +1,12 @@
 [package]
 name = "revolution-dns"
-version = "0.4.5"
+version = "0.5.0"
 edition = "2021"
 
 [dependencies]
 # 0.26.x: corrige RUSTSEC-2026-0118 (laço sem fim na validação NSEC3 do DNSSEC).
-# Na 0.26 o recursor passou a ficar dentro do hickory-resolver (feature "recursor").
 hickory-proto = { version = "0.26.4", features = ["dnssec-ring"] }
-hickory-net = "0.26.4"
 data-encoding = "2"
-hickory-resolver = { version = "0.26.4", features = ["recursor", "dnssec-ring", "serde"] }
 tokio = { version = "1", features = ["full"] }
 ipnet = "2"
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +24,6 @@ rand = "0.10"
 [target.'cfg(target_pointer_width = "64")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
-# hickory 0.26.4 com correções nossas (procure por REVOLUTION em vendor/*/src).
+# hickory-proto 0.26.4 com correção nossa (procure por REVOLUTION em vendor/*/src).
 [patch.crates-io]
-hickory-resolver = { path = "vendor/hickory-resolver" }
 hickory-proto = { path = "vendor/hickory-proto" }
