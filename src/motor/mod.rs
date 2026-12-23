@@ -34,6 +34,8 @@ const MAX_FUNDO: u8 = 7;
 const MAX_APELIDOS: usize = 12;
 const MAX_DESCIDAS: usize = 24;
 const PRAZO: Duration = Duration::from_millis(1800);
+/// Para os tipos que há servidor que ignora: desiste logo, e o endereço comum diz se o nome é um apelido.
+const PRAZO_TIPO_NOVO: Duration = Duration::from_millis(1000);
 const DELEGACAO_MIN: u64 = 60;
 const DIA: u64 = 86_400;
 const HORA: u64 = 3600;
@@ -145,6 +147,8 @@ pub struct Motor {
 }
 
 fn chave_zona(n: &Name) -> Chave { chave(n, RecordType::NS, 1) }
+/// Tipos que todo servidor conhece.
+fn basico(t: RecordType) -> bool { matches!(t, RecordType::A | RecordType::AAAA | RecordType::NS | RecordType::SOA | RecordType::CNAME | RecordType::DS | RecordType::DNSKEY | RecordType::MX | RecordType::TXT | RecordType::PTR) }
 fn agora_unix() -> u32 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32) }
 fn limitar(ttl: u32, min: u64, max: u64) -> Duration { Duration::from_secs((ttl as u64).clamp(min, max)) }
 fn ip_de(r: &Record) -> Option<IpAddr> { match &r.data { RData::A(a) => Some(a.0.into()), RData::AAAA(a) => Some(a.0.into()), _ => None } }
@@ -168,6 +172,9 @@ fn menor_ttl(regs: &[Record]) -> u32 { regs.iter().map(|r| r.ttl).min().unwrap_o
 fn classificar(m: &Message, zona: &Name, nome: &Name, tipo: RecordType) -> Classe {
     let agora = Instant::now();
     let rcode = m.metadata.response_code;
+    let nada = |inexistente| Classe::Duvidosa(Cru { dado: Dado::Nao { inexistente, soa: None }, provas: vec![], desde: agora, ate: agora + limitar(SEM_SOA_S, 1, DIA) });
+    // servidor antigo que não conhece o tipo (HTTPS em share-dns.net): para o cliente é o mesmo que não haver. Os tipos básicos todos conhecem
+    if rcode == ResponseCode::NotImp && !basico(tipo) { return nada(false); }
     if rcode != ResponseCode::NoError && rcode != ResponseCode::NXDomain { return Classe::NaoServe; }
     let provas: Vec<Record> = m.authorities.iter().filter(|r| zona.zone_of(&r.name) && (e_prova(r.record_type()) || cobre(r).is_some_and(|t| e_prova(t) || t == RecordType::SOA))).cloned().collect();
     let resp = conjuntos(&m.answers, zona);
@@ -180,6 +187,8 @@ fn classificar(m: &Message, zona: &Name, nome: &Name, tipo: RecordType) -> Class
         }).collect();
         return Classe::Resposta(l);
     }
+    // só outro tipo do mesmo nome (oast.fun manda o A a quem pede AAAA): o nome existe e o tipo não
+    if m.metadata.authoritative && !resp.is_empty() && resp.iter().all(|x| x.0 == *nome) && tipo != RecordType::DS && tipo != RecordType::DNSKEY { return nada(false); }
     if !m.answers.is_empty() && !resp.is_empty() { return Classe::NaoServe; }
     let aut = conjuntos(&m.authorities, zona);
     // delegação: NS de um nome abaixo desta zona, no caminho do que procuramos
@@ -212,7 +221,7 @@ fn classificar(m: &Message, zona: &Name, nome: &Name, tipo: RecordType) -> Class
     if soa.is_none() && !m.metadata.authoritative {
         // com algo na autoridade é um servidor que não cuida da zona e aponta para outro lugar
         if !m.authorities.is_empty() || !m.answers.is_empty() || tipo == RecordType::DS { return Classe::NaoServe; }
-        return Classe::Duvidosa(Cru { dado: Dado::Nao { inexistente: rcode == ResponseCode::NXDomain, soa: None }, provas: vec![], desde: agora, ate: agora + limitar(SEM_SOA_S, 1, DIA) });
+        return nada(rcode == ResponseCode::NXDomain);
     }
     let ttl = soa.as_ref().map_or(SEM_SOA_S, |r| match &r.data { RData::SOA(s) => r.ttl.min(s.minimum), _ => SEM_SOA_S });
     Classe::Negativa(Cru { dado: Dado::Nao { inexistente: rcode == ResponseCode::NXDomain, soa }, provas, desde: agora, ate: agora + limitar(ttl, 1, HORA * 3) })
@@ -280,7 +289,14 @@ impl Motor {
             let k = chave(nome, tipo, 0);
             if let Some((e, ate)) = self.falhas.lock().unwrap().get(&k) { if *ate > Instant::now() { return Err(e.clone()); } }
             let p = p.descer(nome, tipo)?;
-            let r = self.descer(nome, tipo, &p).await;
+            let mut r = self.descer(nome, tipo, &p).await;
+            if !basico(tipo) && matches!(r, Err(Erro::SemResposta)) {
+                // ninguém respondeu ao tipo (usda.gov ignora HTTPS): se o nome for apelido, o destino pode ter; se não, é como não haver
+                if let Ok(c) = self.buscar(nome, RecordType::A, &p).await {
+                    let agora = Instant::now();
+                    r = Ok(match &c.dado { Dado::Tem { apelido: true, .. } => c, _ => Arc::new(Cru { dado: Dado::Nao { inexistente: false, soa: None }, provas: vec![], desde: agora, ate: agora + Duration::from_secs(SEM_SOA_S.into()) }) });
+                }
+            }
             // o limite é deste pedido, não do nome: outro pode ter mais sorte
             if let Err(e @ Erro::SemResposta) = &r { if p.caminho.len() == 1 { self.falhas.lock().unwrap().put(k, (e.clone(), Instant::now() + FALHA_VALE)); } }
             r
@@ -342,6 +358,8 @@ impl Motor {
         let mut procurando: FuturesUnordered<Fut<'_, R<Vec<IpAddr>>>> = FuturesUnordered::new();
         let mut voando = FuturesUnordered::new();
         let (mut limite, mut repetiu, mut lancar) = (false, false, true);
+        // endereços que o pai deu podem estar velhos (richylam.org): se nenhum servir, procura os atuais dos mesmos nomes
+        let mut com_cola: Vec<&Name> = z.ns.iter().filter(|n| z.cola.contains_key(*n) && !n.is_root()).collect();
         let mut duvidosa: Option<Cru> = None;
         let mut relogio = tokio::time::Instant::now();
         loop {
@@ -352,14 +370,15 @@ impl Motor {
             if voando.is_empty() && fila.is_empty() && procurando.is_empty() {
                 // ninguém disse coisa melhor (www.bloombergindustry.com, qh-cdn.com)
                 if let Some(c) = duvidosa { return Ok(Classe::Negativa(c)); }
-                // todos falharam: uma segunda volta, porque um pacote se perde
-                if repetiu || segunda.is_empty() || limite { return Err(if limite { Erro::Limite } else { Erro::SemResposta }); }
+                if faltam.is_empty() && !com_cola.is_empty() && !limite && basico(tipo) { faltam.append(&mut com_cola); continue; }
+                // todos falharam: uma segunda volta, porque um pacote se perde. Com o pacote simples: há quem descarte o outro sem avisar
+                if repetiu || segunda.is_empty() || limite || !basico(tipo) { return Err(if limite { Erro::Limite } else { Erro::SemResposta }); }
                 repetiu = true; self.rede.ordenar(&mut segunda); segunda.truncate(4); fila = segunda.iter().rev().copied().collect();
             }
             if lancar || voando.is_empty() {
                 if let Some(ip) = fila.pop() {
                     if p.perguntas.fetch_add(1, Relaxed) >= MAX_PERGUNTAS { limite = true; fila.clear(); faltam.clear(); continue; }
-                    voando.push(async move { (ip, self.rede.perguntar(ip, nome, tipo, p.outra, PRAZO).await) });
+                    voando.push(async move { (ip, self.rede.perguntar(ip, nome, tipo, p.outra, repetiu, if basico(tipo) { PRAZO } else { PRAZO_TIPO_NOVO }).await) });
                     relogio = tokio::time::Instant::now() + self.rede.paciencia(ip);
                 }
                 lancar = false;
@@ -458,7 +477,10 @@ impl Motor {
                     let Dado::Tem { regs, sigs, apelido: false } = &kc.dado else { return Err(forjado("há DS, mas não há DNSKEY")) };
                     let todas: Vec<DNSKEY> = regs.iter().filter_map(prova::chave).cloned().collect();
                     let fortes: Vec<DNSKEY> = todas.iter().filter(|k| ds.iter().take(12).any(|d| d.algorithm() == algoritmo(k) && k.calculate_key_tag().ok() == Some(d.key_tag()) && d.covers(z, k).unwrap_or(false))).cloned().collect();
-                    if conferir(regs, sigs, z, &fortes, agora, &p.contas).is_none() { self.esquecer(z, RecordType::DNSKEY); self.esquecer(z, RecordType::DS); return Err(forjado("a DNSKEY não confere com o DS")); }
+                    if conferir(regs, sigs, z, &fortes, agora, &p.contas).is_none() {
+                        // a chave que o DS aponta é curta demais para valer (ahau.edu.cn): como algoritmo que não conhecemos
+                        if prova::chave_curta(sigs.iter(), &fortes) { self.anotar(z, Estado::Insegura, ate.min(kc.ate)); return Ok(Estado::Insegura); }
+                        self.esquecer(z, RecordType::DNSKEY); self.esquecer(z, RecordType::DS); return Err(forjado("a DNSKEY não confere com o DS")); }
                     ate = ate.min(kc.ate); Estado::Segura(Arc::new(todas))
                 }
             }
@@ -642,6 +664,10 @@ mod testes {
         assert!(matches!(cl(&msg(false, OK, vec![], vec![], vec![]), "com.", "loja.com.", RecordType::DS), Classe::NaoServe));
         assert!(matches!(cl(&msg(true, ResponseCode::NXDomain, vec![], vec![soa("loja.com.")], vec![]), "loja.com.", "x.loja.com.", RecordType::A), Classe::Negativa(Cru { dado: Dado::Nao { inexistente: true, .. }, .. })));
         assert!(matches!(cl(&msg(true, ResponseCode::Refused, vec![], vec![soa("loja.com.")], vec![]), "loja.com.", "x.loja.com.", RecordType::A), Classe::NaoServe));
+        assert!(matches!(cl(&msg(true, ResponseCode::NotImp, vec![], vec![], vec![]), "loja.com.", "x.loja.com.", RecordType::HTTPS), Classe::Duvidosa(_)));
+        assert!(matches!(cl(&msg(true, ResponseCode::NotImp, vec![], vec![], vec![]), "loja.com.", "x.loja.com.", RecordType::A), Classe::NaoServe));
+        assert!(matches!(cl(&msg(true, OK, vec![a("x.loja.com.", [1, 1, 1, 1])], vec![], vec![]), "loja.com.", "x.loja.com.", RecordType::AAAA), Classe::Duvidosa(_)));
+        assert!(matches!(cl(&msg(true, OK, vec![a("y.loja.com.", [1, 1, 1, 1])], vec![], vec![]), "loja.com.", "x.loja.com.", RecordType::AAAA), Classe::NaoServe));
         // SOA de zona que não contém o nome não vale
         assert!(matches!(cl(&msg(false, OK, vec![], vec![soa("y.loja.com.")], vec![]), "loja.com.", "x.loja.com.", RecordType::A), Classe::NaoServe));
     }
@@ -736,6 +762,30 @@ mod testes {
         let z = Zona { nome: n("ex."), ns: vec![n("n1.ex.")], cola: HashMap::from([(n("n1.ex."), vec!["127.0.0.2".parse().unwrap(), "127.0.0.3".parse().unwrap()])]), ate: Instant::now() + Duration::from_secs(60) };
         for _ in 0..8 { assert!(matches!(m.perguntar_zona(&z, &n("tem.ex."), RecordType::A, &Pedido::novo()).await, Ok(Classe::Resposta(_)))); }
         assert!(matches!(m.perguntar_zona(&z, &n("nada.ex."), RecordType::A, &Pedido::novo()).await, Ok(Classe::Negativa(_))));
+    }
+    #[tokio::test]
+    async fn tipo_ignorado_pelo_servidor_segue_o_apelido() {
+        let (c, porta) = (Arc::new(AtomicU32::new(0)), 35314);
+        falso("127.0.0.1", porta, c.clone(), |q| match (q.query_type(), q.name().to_ascii().as_str()) {
+            (RecordType::A, "www.ex.") => msg(true, OK, vec![apelido("www.ex.", "fim.ex.")], vec![], vec![]),
+            (RecordType::HTTPS, "fim.ex.") => msg(true, OK, vec![], vec![soa("ex.")], vec![]),
+            (RecordType::A, _) => msg(true, OK, vec![a("so.ex.", [9, 9, 9, 9])], vec![], vec![]),
+            _ => msg(true, ResponseCode::ServFail, vec![], vec![], vec![]),
+        }).await;
+        let m = motor_local(porta);
+        let r = m.resolver(&n("www.ex."), RecordType::HTTPS, false).await.unwrap();
+        assert_eq!((r.rcode, r.answers.len(), r.authority.len()), (OK, 1, 1));
+        assert!(m.resolver(&n("so.ex."), RecordType::HTTPS, false).await.unwrap().answers.is_empty());
+        assert!(m.resolver(&n("so.ex."), RecordType::AAAA, false).await.is_err());   // tipo básico: erro é erro
+    }
+    #[tokio::test]
+    async fn endereco_velho_no_pai_busca_o_atual() {
+        let (c, porta) = (Arc::new(AtomicU32::new(0)), 35315);
+        // a raiz delega ex. para um servidor de outra zona, com endereço que já não serve
+        falso("127.0.0.1", porta, c.clone(), |q| if q.name().to_ascii().ends_with("ex.") { msg(false, OK, vec![], vec![ns("ex.", "n1.org.")], vec![a("n1.org.", [127, 0, 0, 2])]) } else { msg(true, OK, vec![a("n1.org.", [127, 0, 0, 3])], vec![], vec![]) }).await;
+        falso("127.0.0.2", porta, c.clone(), |_| msg(false, ResponseCode::Refused, vec![], vec![], vec![])).await;
+        falso("127.0.0.3", porta, c.clone(), |_| msg(true, OK, vec![a("www.ex.", [9, 9, 9, 9])], vec![], vec![])).await;
+        assert_eq!(motor_local(porta).resolver(&n("www.ex."), RecordType::A, false).await.unwrap().answers.len(), 1);
     }
     #[test]
     fn nao_anda_em_circulos() {

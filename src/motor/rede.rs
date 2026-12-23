@@ -42,9 +42,9 @@ impl Rede {
     /// Quanto esperar deste servidor antes de perguntar também a outro.
     pub fn paciencia(&self, ip: IpAddr) -> Duration { Duration::from_millis((self.ver(ip).ms.unwrap_or(MS_DESCONHECIDO) * 2.5).clamp(150.0, 700.0) as u64) }
 
-    pub async fn perguntar(&self, ip: IpAddr, nome: &Name, tipo: RecordType, outra: bool, prazo: Duration) -> Result<Message, Falha> {
+    pub async fn perguntar(&self, ip: IpAddr, nome: &Name, tipo: RecordType, outra: bool, simples: bool, prazo: Duration) -> Result<Message, Falha> {
         let t0 = Instant::now();
-        let edns = !self.ver(ip).sem_edns;
+        let edns = !simples && !self.ver(ip).sem_edns;
         let mut r = self.uma(ip, nome, tipo, edns.then_some(if outra { EDNS_BYTES_2 } else { EDNS_BYTES }), prazo).await;
         if edns && matches!(&r, Ok(m) if matches!(m.metadata.response_code, ResponseCode::FormErr | ResponseCode::NotImp | ResponseCode::BADVERS)) {
             if let Ok(m) = self.uma(ip, nome, tipo, None, prazo).await {
@@ -54,6 +54,8 @@ impl Rede {
         }
         match &r {
             Ok(_) => { let ms = t0.elapsed().as_secs_f32() * 1000.0; self.mudar(ip, |s| { s.ms = Some(s.ms.map_or(ms, |a| a * 0.7 + ms * 0.3)); s.falhas = 0; s.parado_ate = None; }) }
+            // muitos servidores ignoram os tipos novos (HTTPS): não quer dizer que estejam fora do ar
+            Err(_) if !super::basico(tipo) => {}
             Err(_) => self.mudar(ip, |s| {
                 s.falhas += 1; s.ms = Some((s.ms.unwrap_or(MS_DESCONHECIDO) * 1.5).min(3000.0));
                 if s.falhas >= 2 { s.parado_ate = Some(Instant::now() + Duration::from_secs((5u64 << s.falhas.min(6)).min(120))); }
